@@ -248,7 +248,11 @@ const VideoMeet = () => {
 
         const roomPath = window.location.pathname.replace(/^\//, '') || 'default-room';
 
-        const socket = io.connect(server_url, { secure: false, transports: ['websocket', 'polling'] });
+        const socket = io.connect(server_url, { 
+            secure: false, 
+            transports: ['websocket'],
+            query: { room: roomPath }
+        });
         socketRef.current = socket;
 
         socket.on('connect', () => {
@@ -329,13 +333,13 @@ const VideoMeet = () => {
                 }
             });
 
-            // Listen for new producers
-            socket.on('new-producer', async (prodInfo) => {
+            // Listen for new producers (cleanup previous listener to prevent duplicates)
+            socket.off('new-producer').on('new-producer', async (prodInfo) => {
                 await consumeProducer(prodInfo);
             });
 
             // Listen for closed producers
-            socket.on('producer-closed', ({ producerId, producerSocketId }) => {
+            socket.off('producer-closed').on('producer-closed', ({ producerId, producerSocketId }) => {
                 setVideos((prevVideos) => {
                     const filtered = prevVideos.filter(v => v.socketId !== producerSocketId);
                     videoRef.current = filtered;
@@ -345,12 +349,12 @@ const VideoMeet = () => {
             });
 
             // Listen for peer-joined
-            socket.on('peer-joined', ({ socketId, username: peerName }) => {
+            socket.off('peer-joined').on('peer-joined', ({ socketId, username: peerName }) => {
                 setParticipants(prev => ({ ...prev, [socketId]: peerName }));
             });
 
             // Listen for peer-left
-            socket.on('peer-left', ({ socketId }) => {
+            socket.off('peer-left').on('peer-left', ({ socketId }) => {
                 setVideos((prevVideos) => {
                     const filtered = prevVideos.filter(v => v.socketId !== socketId);
                     videoRef.current = filtered;
@@ -363,8 +367,8 @@ const VideoMeet = () => {
                 });
             });
 
-            // Listen for chat messages
-            socket.on('chat-message', (data, sender, socketIdSender) => {
+            // Listen for chat messages (cleanup previous listener so messages are NEVER duplicated)
+            socket.off('chat-message').on('chat-message', (data, sender, socketIdSender) => {
                 setMessages((prevMessages) => [
                     ...prevMessages,
                     { sender: sender, data: data }

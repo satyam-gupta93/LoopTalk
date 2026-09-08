@@ -1,6 +1,14 @@
 import mediasoup from "mediasoup";
 import { Server } from "socket.io";
 import { mediasoupConfig } from "../config/mediasoupConfig.js";
+import {
+  initRedisAdapter,
+  addParticipantToRedis,
+  removeParticipantFromRedis,
+  getParticipantsFromRedis,
+  addMessageToRedis,
+  getMessagesFromRedis
+} from "../config/redisConfig.js";
 
 // Global Workers Pool
 let workers = [];
@@ -78,6 +86,9 @@ export const connectToSocket = (server) => {
     }
   });
 
+  // Attach Redis Pub/Sub Adapter for multi-instance scaling
+  initRedisAdapter(io);
+
   io.on("connection", (socket) => {
     let currentRoomPath = null;
 
@@ -102,6 +113,9 @@ export const connectToSocket = (server) => {
         room.peers.set(socket.id, peer);
         socket.join(roomPath);
 
+        // Store active participant in Redis Hash
+        await addParticipantToRedis(roomPath, socket.id, peer.username);
+
         console.log(`[Mediasoup] User "${peer.username}" (${socket.id}) joined room "${roomPath}"`);
 
         // Collect existing producers in room for the newcomer to consume
@@ -120,17 +134,21 @@ export const connectToSocket = (server) => {
           }
         }
 
-        // Notify other peers in room about new peer
+        // Notify other peers in room about new peer (broadcasts across all server instances via Redis)
         socket.to(roomPath).emit("peer-joined", {
           socketId: socket.id,
           username: peer.username
         });
 
+        // Fetch unified messages from Redis
+        const redisMessages = await getMessagesFromRedis(roomPath);
+        const existingMessages = redisMessages.length > 0 ? redisMessages : room.messages;
+
         // Callback with router RTP capabilities, existing producers, and messages
         callback({
           rtpCapabilities: room.router.rtpCapabilities,
           existingProducers,
-          existingMessages: room.messages
+          existingMessages
         });
       } catch (error) {
         console.error("[Mediasoup] Error joining room:", error);
@@ -373,7 +391,7 @@ export const connectToSocket = (server) => {
     /**
      * 8. CHAT MESSAGE
      */
-    socket.on("chat-message", ({ text, sender }) => {
+    socket.on("chat-message", async ({ text, sender }) => {
       if (!currentRoomPath) return;
 
       const room = rooms.get(currentRoomPath);
@@ -387,14 +405,17 @@ export const connectToSocket = (server) => {
       };
 
       room.messages.push(msgObj);
+      // Persist to Redis List with auto-expiration TTL
+      await addMessageToRedis(currentRoomPath, msgObj);
 
+      // Broadcasts across all server instances via Redis Pub/Sub
       io.to(currentRoomPath).emit("chat-message", msgObj.data, msgObj.sender, msgObj["socket-id-sender"]);
     });
 
     /**
      * 9. DISCONNECT & CLEANUP
      */
-    socket.on("disconnect", () => {
+    socket.on("disconnect", async () => {
       console.log(`[Socket] Client disconnected: ${socket.id}`);
 
       if (!currentRoomPath) return;
@@ -423,6 +444,8 @@ export const connectToSocket = (server) => {
         }
 
         room.peers.delete(socket.id);
+        // Clean up from Redis Hash
+        await removeParticipantFromRedis(currentRoomPath, socket.id);
 
         socket.to(currentRoomPath).emit("peer-left", {
           socketId: socket.id,
