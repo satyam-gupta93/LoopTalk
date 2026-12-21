@@ -1,6 +1,7 @@
 
-  import React, { useState, useEffect } from 'react';
+  import React, { useState, useEffect, useContext } from 'react';
   import { useNavigate } from 'react-router-dom';
+  import { AuthContext } from '../contexts/AuthContext';
   import {
     Video,
     Menu,
@@ -17,7 +18,7 @@
 
   export default function LandingPage() {
     const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-    const [isAuthenticated, setIsAuthenticated] = useState(false);
+    const { isAuthenticated, handleLogout: endSession } = useContext(AuthContext);
     const [showProfileMenu, setShowProfileMenu] = useState(false);
     const [currentTime, setCurrentTime] = useState(new Date());
 
@@ -31,23 +32,16 @@
       return () => clearInterval(timer);
     }, []);
 
-    // Check if user is authenticated on component mount
-    useEffect(() => {
-      const token = localStorage.getItem('token');
-      setIsAuthenticated(!!token);
-    }, []);
-
     const handleNavigation = (path) => {
       navigate(path);
       window.scrollTo(0, 0);
       console.log(`Navigating to ${path}`);
     };
 
-    const handleLogout = () => {
-      localStorage.removeItem('token');
-      setIsAuthenticated(false);
+    const handleLogout = async () => {
       setShowProfileMenu(false);
-      handleNavigation('/');
+      await endSession('/');
+      window.scrollTo(0, 0);
     };
 
     const handleMobileNavClick = (path) => {

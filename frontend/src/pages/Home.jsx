@@ -1,14 +1,17 @@
 
 import React, { useContext, useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { AuthContext } from '../contexts/AuthContext';
 import withAuth from '../utils/withAuth';
 
 function Home() {
   const navigate = useNavigate();
+  const location = useLocation();
+  // One-time notice passed after sign-up (Task 1.1 verify-email message).
+  const [notice, setNotice] = useState(location.state?.message || "");
   const [meetingCode, setMeetingCode] = useState("");
   const [currentTime, setCurrentTime] = useState(new Date());
-  const { addToUserHistory } = useContext(AuthContext);
+  const { addToUserHistory, handleLogout } = useContext(AuthContext);
 
   // Update time every second
   useEffect(() => {
@@ -77,10 +80,7 @@ function Home() {
                 History
               </button>
               <button
-                onClick={() => {
-                  localStorage.removeItem("token");
-                  navigate("/auth");
-                }}
+                onClick={() => handleLogout("/auth")}
                 className="text-slate-300 cursor-pointer hover:text-white transition font-medium flex items-center gap-2"
               >
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -101,6 +101,18 @@ function Home() {
         <div className="fixed bottom-0 right-0 w-[600px] h-[600px] bg-gradient-to-tl from-emerald-200/40 via-teal-100/20 to-transparent pointer-events-none z-0"></div>
         
         <div className="max-w-6xl mx-auto relative z-10">
+          {notice && (
+            <div className="mb-8 flex items-center justify-between gap-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-emerald-800">
+              <p className="text-sm font-medium">{notice}</p>
+              <button
+                onClick={() => setNotice("")}
+                aria-label="Dismiss"
+                className="cursor-pointer text-lg leading-none text-emerald-600 hover:text-emerald-800"
+              >
+                ×
+              </button>
+            </div>
+          )}
           <div className="flex flex-col lg:flex-row items-center gap-12 lg:gap-16">
             {/* Left Side - Text and Actions */}
             <div className="flex-1 w-full max-w-xl">
