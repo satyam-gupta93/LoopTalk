@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
-import { Session } from "../models/sessionModel.js";
+import { RetiredSessionToken, Session } from "../models/sessionModel.js";
 
 export const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 export const SESSION_COOKIE_NAME = "lt_session";
@@ -11,6 +11,9 @@ const REMEMBERED_TTL_MS = 7 * DAY_MS;
 // Without "Remember me" the browser drops the cookie on close; this is
 // only a server-side backstop for browsers that restore session cookies.
 const SESSION_ONLY_TTL_MS = 1 * DAY_MS;
+// Tabs of one browser share the cookie, so two of them can renew with the
+// same token at once. The token just rotated out is accepted this long.
+const ROTATION_GRACE_MS = 30 * 1000;
 
 let generatedSecret = null;
 const getAccessSecret = () => {
@@ -71,13 +74,63 @@ export const createSession = async (user, { rememberMe, req }) => {
     return { session, sessionToken };
 };
 
-// Pushes the inactivity deadline forward; called on every renewal.
-export const extendSession = async (session) => {
-    session.lastActiveAt = new Date();
-    session.expiresAt = new Date(Date.now() + sessionTtlMs(session.rememberMe));
-    await session.save();
-    return session;
+// Swaps the session token for a new one and pushes the inactivity deadline
+// forward. Returns the new token, or null if another request rotated this
+// session first (the caller then keeps the cookie that request set).
+export const rotateSession = async (session) => {
+    const oldHash = session.tokenHash;
+    const newToken = crypto.randomBytes(48).toString("hex");
+    const now = new Date();
+
+    const rotated = await Session.findOneAndUpdate(
+        { _id: session._id, tokenHash: oldHash, revokedAt: null },
+        {
+            $set: {
+                tokenHash: hashToken(newToken),
+                previousTokenHash: oldHash,
+                rotatedAt: now,
+                lastActiveAt: now,
+                expiresAt: new Date(now.getTime() + sessionTtlMs(session.rememberMe)),
+            },
+        },
+        { new: true }
+    );
+    if (!rotated) return null;
+
+    await RetiredSessionToken.updateOne(
+        { tokenHash: oldHash },
+        {
+            $setOnInsert: {
+                tokenHash: oldHash,
+                sessionId: session._id,
+                userId: session.userId,
+                expiresAt: new Date(now.getTime() + REMEMBERED_TTL_MS),
+            },
+        },
+        { upsert: true }
+    );
+    return newToken;
 };
+
+// Token that was rotated out moments ago by a concurrent renewal.
+export const findSessionInRotationGrace = async (sessionToken) => {
+    const session = await Session.findOne({
+        previousTokenHash: hashToken(sessionToken),
+        revokedAt: null,
+        expiresAt: { $gt: new Date() },
+    });
+    if (!session || !session.rotatedAt) return null;
+    return Date.now() - session.rotatedAt.getTime() <= ROTATION_GRACE_MS ? session : null;
+};
+
+export const findRetiredToken = (sessionToken) =>
+    RetiredSessionToken.findOne({ tokenHash: hashToken(sessionToken) });
+
+export const revokeAllUserSessions = (userId, reason) =>
+    Session.updateMany(
+        { userId, revokedAt: null },
+        { $set: { revokedAt: new Date(), revokedReason: reason } }
+    );
 
 export const findActiveSessionByToken = async (sessionToken) => {
     if (!sessionToken) return null;

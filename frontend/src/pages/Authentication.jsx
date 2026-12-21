@@ -1,4 +1,4 @@
-import React, { useState, useContext } from 'react';
+import React, { useState, useContext, useRef } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { Video, LockKeyhole, User, Mail, AtSign, Eye, EyeOff, Loader2 } from 'lucide-react';
 import { AuthContext } from '../contexts/AuthContext';
@@ -53,6 +53,9 @@ export default function Authentication() {
   const [error, setError] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // State updates are async, so two clicks in the same frame could both see
+  // isSubmitting === false. The ref blocks the second one immediately.
+  const submittingRef = useRef(false);
   const [formState, setFormState] = useState(0); // 0 = login, 1 = register
   const [showPassword, setShowPassword] = useState(false);
 
@@ -60,7 +63,7 @@ export default function Authentication() {
   const nextParam = new URLSearchParams(location.search).get('next');
   const redirectTo = getSafeRedirect(nextParam || location.state?.from);
 
-  const { handleRegister, handleLogin, isLoading, isAuthenticated } = useContext(AuthContext);
+  const { handleRegister, handleLogin, isLoading, isAuthenticated, authNotice } = useContext(AuthContext);
 
   const clearFieldError = (field) => {
     setFieldErrors((prev) => {
@@ -125,7 +128,7 @@ export default function Authentication() {
 
   const handleAuth = async () => {
     // Guard against double-clicks / repeated Enter presses.
-    if (isSubmitting) return;
+    if (submittingRef.current) return;
 
     if (formState === 0) {
       const errors = validateLoginForm();
@@ -143,6 +146,7 @@ export default function Authentication() {
       }
     }
 
+    submittingRef.current = true;
     setIsSubmitting(true);
     setError('');
     setFieldErrors({});
@@ -164,14 +168,17 @@ export default function Authentication() {
       if (data?.errors) {
         setFieldErrors(data.errors);
       }
-      if (!err?.response) {
+      // Only server-written messages for 4xx are shown; anything else gets a
+      // generic message so technical details never reach the user.
+      if (err?.request && !err?.response) {
         setError('You appear to be offline. Please try again.');
-      } else if (err.response.status >= 500) {
+      } else if (!err?.response || err.response.status >= 500) {
         setError('Something went wrong. Please try again shortly.');
       } else {
         setError(data?.message || 'Something went wrong. Please try again shortly.');
       }
     } finally {
+      submittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -271,6 +278,12 @@ export default function Authentication() {
               Sign Up
             </button>
           </div>
+
+          {authNotice && !error && (
+            <div className="mb-5 p-3 bg-amber-950/50 border border-amber-700 rounded-lg" role="alert">
+              <p className="text-amber-300 text-sm">{authNotice}</p>
+            </div>
+          )}
 
           {/* Form */}
           <div className="space-y-5">
