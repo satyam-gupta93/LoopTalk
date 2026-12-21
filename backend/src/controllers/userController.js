@@ -1,14 +1,19 @@
 import { User } from "../models/userModel.js";
 import { Meeting } from "../models/meetingModel.js";
+import { Session } from "../models/sessionModel.js";
 import httpStatus from "http-status";
 import bcrypt from "bcrypt";
 import {
   SESSION_COOKIE_NAME,
   clearSessionCookie,
   createSession,
-  extendSession,
   findActiveSessionByToken,
+  findRetiredToken,
+  findSessionInRotationGrace,
+  hashToken,
   publicUser,
+  revokeAllUserSessions,
+  rotateSession,
   sessionResponse,
   setSessionCookie,
 } from "../utils/session.js";
@@ -214,29 +219,62 @@ const login = async (req, res) => {
   }
 };
 
-// REFRESH (Task 1.3: silent session renewal and restore on load)
+const sessionEnded = (res, code = "SESSION_ENDED") => {
+  clearSessionCookie(res);
+  return res.status(httpStatus.UNAUTHORIZED).json({
+    success: false,
+    code,
+    message: code === "SESSION_REUSED"
+      ? "For your security, you've been signed out. Please sign in again."
+      : "Please sign in to continue.",
+  });
+};
+
+// REFRESH (Task 1.3 silent renewal; Task 1.7 token rotation and reuse detection)
+// Every renewal swaps the session token for a new one. A token that was
+// already swapped out showing up again means the cookie was copied, so every
+// session of that user is ended.
 const refreshSession = async (req, res) => {
   try {
-    const session = await findActiveSessionByToken(req.cookies?.[SESSION_COOKIE_NAME]);
-    const user = session ? await User.findById(session.userId) : null;
+    const sessionToken = req.cookies?.[SESSION_COOKIE_NAME];
+    if (!sessionToken) return sessionEnded(res);
 
-    if (!session || !user) {
-      clearSessionCookie(res);
-      return res.status(httpStatus.UNAUTHORIZED).json({
-        success: false,
-        code: "SESSION_ENDED",
-        message: "Please sign in to continue.",
+    const session = await Session.findOne({ tokenHash: hashToken(sessionToken) });
+    if (session) {
+      if (session.revokedAt || session.expiresAt <= new Date()) {
+        return sessionEnded(res, session.revokedReason === "reuse" ? "SESSION_REUSED" : "SESSION_ENDED");
+      }
+      const user = await User.findById(session.userId);
+      if (!user) return sessionEnded(res);
+
+      const newToken = await rotateSession(session);
+      // Null means a concurrent renewal already rotated it and set the cookie.
+      if (newToken) setSessionCookie(res, newToken, session.rememberMe);
+
+      return res.status(httpStatus.OK).json({
+        success: true,
+        ...sessionResponse(user, session),
       });
     }
 
-    await extendSession(session);
-    // Re-issuing the cookie restarts the 7-day inactivity window.
-    setSessionCookie(res, req.cookies[SESSION_COOKIE_NAME], session.rememberMe);
+    const graceSession = await findSessionInRotationGrace(sessionToken);
+    if (graceSession) {
+      const user = await User.findById(graceSession.userId);
+      if (!user) return sessionEnded(res);
+      return res.status(httpStatus.OK).json({
+        success: true,
+        ...sessionResponse(user, graceSession),
+      });
+    }
 
-    return res.status(httpStatus.OK).json({
-      success: true,
-      ...sessionResponse(user, session),
-    });
+    const retired = await findRetiredToken(sessionToken);
+    if (retired) {
+      console.warn(`Session token reuse detected for user ${retired.userId}; ending all sessions.`);
+      await revokeAllUserSessions(retired.userId, "reuse");
+      return sessionEnded(res, "SESSION_REUSED");
+    }
+
+    return sessionEnded(res);
   } catch (error) {
     console.error("Refresh error:", error);
     return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
@@ -255,6 +293,7 @@ const logout = async (req, res) => {
     const session = await findActiveSessionByToken(req.cookies?.[SESSION_COOKIE_NAME]);
     if (session) {
       session.revokedAt = new Date();
+      session.revokedReason = "sign-out";
       await session.save();
     }
   } catch (error) {
@@ -262,6 +301,21 @@ const logout = async (req, res) => {
   }
   clearSessionCookie(res);
   return res.status(httpStatus.OK).json({ success: true, message: "Signed out" });
+};
+
+// LOGOUT ALL (Task 1.5: ends every session on every device for this user)
+const logoutAll = async (req, res) => {
+  try {
+    await revokeAllUserSessions(req.user._id, "sign-out-all");
+  } catch (error) {
+    console.error("Logout all error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+  clearSessionCookie(res);
+  return res.status(httpStatus.OK).json({ success: true, message: "Signed out of all devices" });
 };
 
 const getUserHistory = async (req, res) => {
@@ -320,4 +374,4 @@ const addToHistory = async (req, res) => {
 
 
 
-export { login, register, refreshSession, getMe, logout, getUserHistory, addToHistory }
+export { login, register, refreshSession, getMe, logout, logoutAll, getUserHistory, addToHistory }

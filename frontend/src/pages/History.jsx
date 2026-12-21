@@ -2,8 +2,9 @@ import React, { useContext, useEffect, useState } from 'react';
 import { AuthContext } from '../contexts/AuthContext';
 import { useNavigate } from 'react-router-dom';
 import { Video, Home, Calendar, Clock, ArrowRight, Inbox } from 'lucide-react';
+import withAuth from '../utils/withAuth';
 
-export default function History() {
+function History() {
     const { getHistoryOfUser } = useContext(AuthContext);
     const [meetings, setMeetings] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -15,6 +16,8 @@ export default function History() {
                 const history = await getHistoryOfUser();
                 setMeetings(history);
             } catch (error) {
+                // An ended session has already been sent to Sign In.
+                if (error?.sessionEnded) return;
                 console.error('Failed to fetch history:', error);
                 // IMPLEMENT SNACKBAR
             } finally {
@@ -178,3 +181,5 @@ export default function History() {
         </div>
     );
 }
+
+export default withAuth(History);

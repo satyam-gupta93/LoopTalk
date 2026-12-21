@@ -5,6 +5,7 @@ import {
   refreshSession,
   getMe,
   logout,
+  logoutAll,
   addToHistory,
   getUserHistory
 } from "../controllers/userController.js";
@@ -17,6 +18,7 @@ UserRouter.post("/login", login);
 UserRouter.post("/register", register);
 UserRouter.post("/refresh", refreshSession);
 UserRouter.post("/logout", logout);
+UserRouter.post("/logout-all", requireAuth, logoutAll);
 UserRouter.get("/me", requireAuth, getMe);
 
 UserRouter.post("/add-to-activity", requireAuth, addToHistory);
