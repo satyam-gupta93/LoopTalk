@@ -16,6 +16,8 @@ const client = axios.create({
 
 // Renew this many seconds before the access token expires.
 const RENEW_BEFORE_EXPIRY_SECONDS = 60;
+// Requests made this close to expiry renew first instead of risking a 401.
+const REQUEST_EXPIRY_MARGIN_SECONDS = 5;
 // After a network or server error, try renewing again after this delay.
 const RENEW_RETRY_DELAY_MS = 30 * 1000;
 const INITIAL_RESTORE_ATTEMPTS = 3;
@@ -25,14 +27,34 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Shared across StrictMode double-mounts so only one renewal runs at a time.
 let renewalInFlight = null;
 
+// Tells other tabs of this browser that the shared session cookie is gone.
+const authChannel = typeof BroadcastChannel !== "undefined"
+    ? new BroadcastChannel("looptalk-auth")
+    : null;
+const SIGNED_OUT_MESSAGE = "signed-out";
+
+const SESSION_REUSED_NOTICE =
+    "For your security, you've been signed out on all devices. Please sign in again.";
+
+const sessionEndedError = () => {
+    const error = new Error("Session ended");
+    error.sessionEnded = true;
+    return error;
+};
+
 export const AuthProvider = ({ children }) => {
 
     const [userData, setUserData] = useState(null);
     const [isLoading, setIsLoading] = useState(true);
+    // Shown on the Sign In page to explain why the user was signed out.
+    const [authNotice, setAuthNotice] = useState("");
 
     const accessTokenRef = useRef(null);
     const accessExpiresAtRef = useRef(0);
     const renewTimerRef = useRef(null);
+    // Set when the session may have ended elsewhere (another tab signed out,
+    // or background renewal was refused). The next user action confirms it.
+    const sessionStaleRef = useRef(false);
 
     const navigate = useNavigate();
 
@@ -43,33 +65,40 @@ export const AuthProvider = ({ children }) => {
         }
     };
 
-    const clearSession = useCallback(() => {
+    const dropAccessToken = useCallback(() => {
         clearRenewTimer();
         accessTokenRef.current = null;
         accessExpiresAtRef.current = 0;
-        setUserData(null);
     }, []);
 
-    // `renew` is assigned below; scheduling goes through a ref so the timer
-    // always calls the latest version.
-    const renewRef = useRef(null);
+    const clearSession = useCallback(() => {
+        dropAccessToken();
+        sessionStaleRef.current = false;
+        setUserData(null);
+    }, [dropAccessToken]);
+
+    // `backgroundRenew` is assigned below; scheduling goes through a ref so
+    // the timer always calls the latest version.
+    const backgroundRenewRef = useRef(null);
 
     const scheduleRenewal = useCallback((delayMs) => {
         clearRenewTimer();
         renewTimerRef.current = setTimeout(() => {
-            renewRef.current?.();
+            backgroundRenewRef.current?.();
         }, Math.max(delayMs, 0));
     }, []);
 
     const applySession = useCallback((data) => {
         accessTokenRef.current = data.accessToken;
         accessExpiresAtRef.current = Date.now() + data.expiresIn * 1000;
+        sessionStaleRef.current = false;
         setUserData(data.user);
         scheduleRenewal((data.expiresIn - RENEW_BEFORE_EXPIRY_SECONDS) * 1000);
     }, [scheduleRenewal]);
 
     // Returns "ok", "signed-out" (no valid session), or "error" (network or
-    // server problem, where the session may still be valid).
+    // server problem, where the session may still be valid). Callers decide
+    // what a refused renewal means for them.
     const renew = useCallback(async () => {
         if (!renewalInFlight) {
             renewalInFlight = client
@@ -77,7 +106,7 @@ export const AuthProvider = ({ children }) => {
                 .then((response) => ({ status: "ok", data: response.data }))
                 .catch((err) => {
                     if (err?.response?.status === httpStatus.UNAUTHORIZED) {
-                        return { status: "signed-out" };
+                        return { status: "signed-out", code: err.response.data?.code };
                     }
                     return { status: "error" };
                 })
@@ -89,16 +118,39 @@ export const AuthProvider = ({ children }) => {
         const result = await renewalInFlight;
         if (result.status === "ok") {
             applySession(result.data);
-        } else if (result.status === "signed-out") {
-            clearSession();
-        } else if (accessTokenRef.current) {
+        } else if (result.code === "SESSION_REUSED") {
+            setAuthNotice(SESSION_REUSED_NOTICE);
+        } else if (result.status === "error" && accessTokenRef.current) {
             // Never sign out an active user over a temporary failure.
             scheduleRenewal(RENEW_RETRY_DELAY_MS);
         }
         return result.status;
-    }, [applySession, clearSession, scheduleRenewal]);
+    }, [applySession, scheduleRenewal]);
 
-    renewRef.current = renew;
+    // Signs this tab out and sends the user to Sign In, keeping the current
+    // page so they return to it afterwards.
+    const endExpiredSession = useCallback(() => {
+        clearSession();
+        authChannel?.postMessage(SIGNED_OUT_MESSAGE);
+        const { pathname, search } = window.location;
+        if (!pathname.startsWith("/auth")) {
+            navigate(`/auth?next=${encodeURIComponent(`${pathname}${search}`)}`, { replace: true });
+        }
+    }, [clearSession, navigate]);
+
+    // Timer/visibility renewals never sign out on their own: a refused
+    // renewal only marks the session stale, and the user's next action
+    // ends it (Task 1.4).
+    const backgroundRenew = useCallback(async () => {
+        const status = await renew();
+        if (status === "signed-out") {
+            dropAccessToken();
+            sessionStaleRef.current = true;
+        }
+        return status;
+    }, [renew, dropAccessToken]);
+
+    backgroundRenewRef.current = backgroundRenew;
 
     // Restore the session on load (page reload, new tab, browser restart).
     useEffect(() => {
@@ -109,7 +161,8 @@ export const AuthProvider = ({ children }) => {
         let cancelled = false;
         const restore = async () => {
             for (let attempt = 1; attempt <= INITIAL_RESTORE_ATTEMPTS; attempt += 1) {
-                const status = await renewRef.current();
+                const status = await renew();
+                if (status === "signed-out") clearSession();
                 if (status !== "error" || attempt === INITIAL_RESTORE_ATTEMPTS) break;
                 await wait(1000 * attempt);
             }
@@ -121,6 +174,8 @@ export const AuthProvider = ({ children }) => {
             cancelled = true;
             clearRenewTimer();
         };
+        // Runs once on mount; renew/clearSession are stable.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     // Timers pause while a laptop sleeps, so renew as soon as the tab is
@@ -130,22 +185,92 @@ export const AuthProvider = ({ children }) => {
             if (document.visibilityState !== "visible" || !accessTokenRef.current) return;
             const secondsLeft = (accessExpiresAtRef.current - Date.now()) / 1000;
             if (secondsLeft <= RENEW_BEFORE_EXPIRY_SECONDS) {
-                renewRef.current();
+                backgroundRenewRef.current();
             }
         };
         document.addEventListener("visibilitychange", handleVisibility);
         return () => document.removeEventListener("visibilitychange", handleVisibility);
     }, []);
 
-    // Makes sure requests go out with a fresh access token.
-    const authHeaders = async () => {
+    // Signing out in another tab removes the shared session cookie. This tab
+    // forgets its access token now and is signed out on its next action.
+    useEffect(() => {
+        if (!authChannel) return undefined;
+        const handleMessage = (event) => {
+            if (event.data !== SIGNED_OUT_MESSAGE || !accessTokenRef.current) return;
+            dropAccessToken();
+            sessionStaleRef.current = true;
+        };
+        authChannel.addEventListener("message", handleMessage);
+        return () => authChannel.removeEventListener("message", handleMessage);
+    }, [dropAccessToken]);
+
+    // "Next action" for a stale session: any click or Enter re-checks the
+    // session, then either carries on silently or sends the user to Sign In.
+    useEffect(() => {
+        const handleAction = async (event) => {
+            if (!sessionStaleRef.current) return;
+            if (event.type === "keydown" && event.key !== "Enter") return;
+            sessionStaleRef.current = false;
+            const status = await renew();
+            if (status === "signed-out") {
+                endExpiredSession();
+            } else if (status === "error") {
+                sessionStaleRef.current = true;
+            }
+        };
+        document.addEventListener("click", handleAction, true);
+        document.addEventListener("keydown", handleAction, true);
+        return () => {
+            document.removeEventListener("click", handleAction, true);
+            document.removeEventListener("keydown", handleAction, true);
+        };
+    }, [renew, endExpiredSession]);
+
+    // Sends an authenticated request. An expired or rejected access token is
+    // renewed behind the scenes and the request retried once, so expiry never
+    // loses the user's work. Requests failing together share one renewal.
+    const authRequest = async (config) => {
         const secondsLeft = (accessExpiresAtRef.current - Date.now()) / 1000;
-        if (!accessTokenRef.current || secondsLeft <= 5) {
-            await renew();
+        if (!accessTokenRef.current || secondsLeft <= REQUEST_EXPIRY_MARGIN_SECONDS) {
+            const status = await renew();
+            if (status === "signed-out") {
+                endExpiredSession();
+                throw sessionEndedError();
+            }
         }
-        return accessTokenRef.current
-            ? { Authorization: `Bearer ${accessTokenRef.current}` }
-            : {};
+
+        const send = (token) => client.request({
+            ...config,
+            headers: { ...config.headers, Authorization: `Bearer ${token}` },
+        });
+
+        const tokenUsed = accessTokenRef.current;
+        try {
+            return await send(tokenUsed);
+        } catch (err) {
+            if (err?.response?.status !== httpStatus.UNAUTHORIZED) throw err;
+
+            // Only renew if nobody else already did since this request left.
+            if (accessTokenRef.current === tokenUsed) {
+                const status = await renew();
+                if (status === "signed-out") {
+                    endExpiredSession();
+                    throw sessionEndedError();
+                }
+                if (status !== "ok") throw err;
+            }
+
+            try {
+                return await send(accessTokenRef.current);
+            } catch (retryErr) {
+                if (retryErr?.response?.status === httpStatus.UNAUTHORIZED) {
+                    endExpiredSession();
+                    throw sessionEndedError();
+                }
+                throw retryErr;
+            }
+        }
     };
 
     const handleRegister = async (name, username, email, password) => {
@@ -159,6 +284,7 @@ export const AuthProvider = ({ children }) => {
         if (request.status === httpStatus.CREATED) {
             // Task 1.1: sign-up signs the user in immediately and
             // takes them to Home with the verify-email notice.
+            setAuthNotice("");
             applySession(request.data);
             navigate("/home", {
                 state: { message: "Account created successfully. Please verify your email." },
@@ -175,34 +301,47 @@ export const AuthProvider = ({ children }) => {
         });
 
         if (request.status === httpStatus.OK) {
+            setAuthNotice("");
             applySession(request.data);
             navigate(getSafeRedirect(redirectTo), { replace: true });
         }
     };
 
-    const handleLogout = async (redirectTo = "/auth") => {
+    const handleLogout = async (redirectTo = "/") => {
         try {
             await client.post("/logout");
         } catch (err) {
             console.error("Logout request failed:", err);
         }
         clearSession();
+        authChannel?.postMessage(SIGNED_OUT_MESSAGE);
+        navigate(redirectTo, { replace: true });
+    };
+
+    const handleLogoutAll = async (redirectTo = "/") => {
+        try {
+            await authRequest({ method: "post", url: "/logout-all" });
+        } catch (err) {
+            if (!err?.sessionEnded) {
+                console.error("Logout all request failed:", err);
+            }
+        }
+        clearSession();
+        authChannel?.postMessage(SIGNED_OUT_MESSAGE);
         navigate(redirectTo, { replace: true });
     };
 
     const getHistoryOfUser = async () => {
-        const request = await client.get("/get-all-activity", {
-            headers: await authHeaders(),
-        });
+        const request = await authRequest({ method: "get", url: "/get-all-activity" });
         return request.data;
     };
 
     const addToUserHistory = async (meetingCode) => {
-        return client.post(
-            "/add-to-activity",
-            { meeting_code: meetingCode },
-            { headers: await authHeaders() }
-        );
+        return authRequest({
+            method: "post",
+            url: "/add-to-activity",
+            data: { meeting_code: meetingCode },
+        });
     };
 
     return (
@@ -212,9 +351,11 @@ export const AuthProvider = ({ children }) => {
                 setUserData,
                 isLoading,
                 isAuthenticated: Boolean(userData),
+                authNotice,
                 handleRegister,
                 handleLogin,
                 handleLogout,
+                handleLogoutAll,
                 getHistoryOfUser,
                 addToUserHistory,
             }}
