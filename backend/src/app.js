@@ -4,6 +4,7 @@ import dotenv from "dotenv"
 import { Server } from "socket.io";
 import mongoose from "mongoose";
 import cors from "cors";
+import cookieParser from "cookie-parser";
 import connectTosocket from "./controllers/socketManger.js";
 import UserRouter from "./routes/userRoutes.js";
 
@@ -13,8 +14,25 @@ dotenv.config();
 //Initialize
 const app = express();
 
+// Session cookies require credentialed CORS, which can't use a wildcard
+// origin. CLIENT_ORIGIN is a comma-separated list of allowed frontends.
+const allowedOrigins = (process.env.CLIENT_ORIGIN || "http://localhost:5173")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
 // middleware
-app.use(cors());
+app.set("trust proxy", 1);
+app.use(cors({
+    origin: (origin, callback) => {
+        if (!origin || allowedOrigins.includes(origin)) {
+            return callback(null, true);
+        }
+        return callback(null, false);
+    },
+    credentials: true,
+}));
+app.use(cookieParser());
 app.use(express.json({limit:"40kb"}));
 app.use(express.urlencoded({limit:"40kb",extended:"true"}));
 
