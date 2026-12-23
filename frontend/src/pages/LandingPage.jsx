@@ -1,6 +1,6 @@
 
   import React, { useState, useEffect, useContext } from 'react';
-  import { useNavigate } from 'react-router-dom';
+  import { useLocation, useNavigate } from 'react-router-dom';
   import { AuthContext } from '../contexts/AuthContext';
   import {
     Video,
@@ -23,6 +23,8 @@
     const [currentTime, setCurrentTime] = useState(new Date());
 
     const navigate = useNavigate();
+    const location = useLocation();
+    const [notice, setNotice] = useState(location.state?.notice || '');
 
     // Update time every second
     useEffect(() => {
@@ -51,6 +53,22 @@
 
     return (
       <div className="min-h-screen bg-white text-slate-900 relative overflow-hidden">
+        {notice && (
+          <div
+            role="status"
+            className="fixed top-24 left-1/2 -translate-x-1/2 z-50 flex items-center gap-4 rounded-xl border border-emerald-700 bg-slate-900/95 px-5 py-3 text-sm text-emerald-300 shadow-lg"
+          >
+            <span>{notice}</span>
+            <button
+              type="button"
+              onClick={() => setNotice('')}
+              aria-label="Dismiss notice"
+              className="text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         {/* Gradient Overlay - Bottom Right */}
         <div className="fixed bottom-0 right-0 w-[600px] h-[600px] bg-gradient-to-tl from-emerald-200/40 via-teal-100/20 to-transparent pointer-events-none z-0"></div>
         

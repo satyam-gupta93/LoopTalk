@@ -49,10 +49,16 @@ export const publicUser = (user) => ({
     username: user.username,
     email: user.email || null,
     emailVerified: Boolean(user.emailVerified),
+    pendingEmail: user.pendingEmail || null,
     avatar: user.avatar || null,
     hasPassword: Boolean(user.password),
     providers: {
         google: Boolean(user.googleId),
+    },
+    meetingPreferences: {
+        defaultDisplayName: user.meetingPreferences?.defaultDisplayName || "",
+        joinMuted: Boolean(user.meetingPreferences?.joinMuted),
+        joinCameraOff: Boolean(user.meetingPreferences?.joinCameraOff),
     },
 });
 
