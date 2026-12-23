@@ -725,6 +725,75 @@ const resetPassword = async (req, res) => {
 };
 
 // CHANGE PASSWORD (Task 2.7: signed-in change; signs out all OTHER devices only)
+// SET PASSWORD (Task 3.5: provider-created accounts with no password yet)
+const setPassword = async (req, res) => {
+  const { password: rawPassword, confirmPassword: rawConfirm } = req.body || {};
+  const password = typeof rawPassword === "string" ? rawPassword : "";
+  const confirmPassword = typeof rawConfirm === "string" ? rawConfirm : "";
+
+  if (req.user.password) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "A password is already set on this account.",
+    });
+  }
+
+  const errors = {};
+  const passwordError = getPasswordError(password, req.user.username);
+  if (passwordError) {
+    errors.password = passwordError;
+  }
+  if (!confirmPassword) {
+    errors.confirmPassword = "Please confirm your password";
+  } else if (password && confirmPassword !== password) {
+    errors.confirmPassword = "Passwords do not match";
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Please fix the errors below",
+      errors,
+    });
+  }
+
+  try {
+    const user = req.user;
+    user.password = await bcrypt.hash(password, 10);
+    await user.save();
+
+    // Task 2.7 outcomes: keep this session, revoke other sessions, clear lockouts.
+    await Session.updateMany(
+      { userId: user._id, _id: { $ne: req.authSession._id }, revokedAt: null },
+      { $set: { revokedAt: new Date(), revokedReason: "password-change" } }
+    );
+    await LoginAttempt.deleteMany({ userId: user._id });
+
+    if (user.email) {
+      try {
+        await sendPasswordChangedEmail({
+          to: user.email,
+          name: user.name,
+        });
+      } catch (emailError) {
+        console.error("Failed to send password-changed email:", emailError);
+      }
+    }
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: "Password set. You can now sign in with your password or Google.",
+      user: publicUser(user),
+    });
+  } catch (error) {
+    console.error("Set password error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
 const changePassword = async (req, res) => {
   const {
     currentPassword: rawCurrent,
@@ -897,4 +966,4 @@ const addToHistory = async (req, res) => {
 
 
 
-export { login, register, refreshSession, getMe, resendVerification, verifyEmail, forgotPassword, checkResetToken, resetPassword, changePassword, logout, logoutAll, getUserHistory, addToHistory }
+export { login, register, refreshSession, getMe, resendVerification, verifyEmail, forgotPassword, checkResetToken, resetPassword, setPassword, changePassword, logout, logoutAll, getUserHistory, addToHistory }

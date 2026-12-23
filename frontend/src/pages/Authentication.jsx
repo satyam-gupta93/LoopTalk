@@ -1,8 +1,9 @@
 import { useState, useContext, useRef, useEffect } from 'react';
-import { Link, Navigate, useLocation } from 'react-router-dom';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import {
   Button,
   Checkbox,
+  Divider,
   Group,
   PasswordInput,
   Progress,
@@ -11,12 +12,32 @@ import {
   TextInput,
   Title,
 } from '@mantine/core';
-import { IconAt, IconEye, IconEyeOff, IconLock, IconMail, IconUser } from '@tabler/icons-react';
+import {
+  IconAt,
+  IconBrandGoogleFilled,
+  IconEye,
+  IconEyeOff,
+  IconLock,
+  IconMail,
+  IconUser,
+} from '@tabler/icons-react';
+import server from '../../environment';
 import { AuthContext } from '../contexts/AuthContext';
 import AppScreen from '../components/AppScreen';
 import SessionLoader from '../components/SessionLoader';
 import { getSafeRedirect } from '../utils/redirect';
 import { getPasswordError, getPasswordStrength } from '../utils/password';
+
+// Messages for ?oauth= set by the backend after a Google sign-in attempt.
+const OAUTH_MESSAGES = {
+  cancelled: 'Sign-in was cancelled.',
+  failed: 'Sign-in failed, please try again.',
+  linked_elsewhere: 'This Google account is linked to another LoopTalk account.',
+  other_google:
+    'This LoopTalk account is already linked to a different Google account.',
+  email_unverified:
+    'An account with this email exists but isn’t verified yet. Sign in with your password and verify your email first.',
+};
 
 const visibilityIcon = ({ reveal }) =>
   reveal ? <IconEyeOff size={18} stroke={1.5} /> : <IconEye size={18} stroke={1.5} />;
@@ -64,11 +85,43 @@ export default function Authentication() {
   const [formState, setFormState] = useState(0); // 0 = login, 1 = register
 
   const location = useLocation();
-  const nextParam = new URLSearchParams(location.search).get('next');
+  const navigate = useNavigate();
+  const searchParams = new URLSearchParams(location.search);
+  const nextParam = searchParams.get('next');
   const redirectTo = getSafeRedirect(nextParam || location.state?.from);
+  const [oauthError, setOauthError] = useState(
+    () => OAUTH_MESSAGES[searchParams.get('oauth')] || ''
+  );
+  const [isRedirectingToGoogle, setIsRedirectingToGoogle] = useState(false);
 
   const { handleRegister, handleLogin, isLoading, isAuthenticated, authNotice } =
     useContext(AuthContext);
+
+  // Drop ?oauth= from the address bar so a reload doesn't show it again.
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (!params.has('oauth')) return;
+    params.delete('oauth');
+    const query = params.toString();
+    navigate(`${location.pathname}${query ? `?${query}` : ''}`, { replace: true });
+  }, [location.pathname, location.search, navigate]);
+
+  // Pressing Back from Google can restore this page from the browser cache
+  // with the button still spinning.
+  useEffect(() => {
+    const handlePageShow = (event) => {
+      if (event.persisted) setIsRedirectingToGoogle(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
+
+  const continueWithGoogle = () => {
+    setOauthError('');
+    setIsRedirectingToGoogle(true);
+    const params = new URLSearchParams({ next: redirectTo });
+    window.location.assign(`${server}/api/user/auth/google/start?${params.toString()}`);
+  };
 
   useEffect(() => {
     if (lockoutSeconds <= 0) return undefined;
@@ -96,6 +149,7 @@ export default function Authentication() {
   const switchMode = (nextMode) => {
     setFormState(nextMode);
     setError('');
+    setOauthError('');
     setFieldErrors({});
   };
 
@@ -161,6 +215,7 @@ export default function Authentication() {
     submittingRef.current = true;
     setIsSubmitting(true);
     setError('');
+    setOauthError('');
     setFieldErrors({});
 
     try {
@@ -208,7 +263,7 @@ export default function Authentication() {
   return (
     <AppScreen>
       <form onSubmit={handleAuth} noValidate>
-        <Stack gap="lg">
+        <Stack gap="md">
           <div>
             <Title order={2}>
               {formState === 0 ? 'Welcome back' : 'Create an account'}
@@ -220,11 +275,33 @@ export default function Authentication() {
             </Text>
           </div>
 
-          {authNotice && !error && (
+          {authNotice && !error && !oauthError && (
             <Text size="sm" c="orange.8" role="alert">
               {authNotice}
             </Text>
           )}
+
+          {oauthError && (
+            <Text size="sm" c="red.7" role="alert">
+              {oauthError}
+            </Text>
+          )}
+
+          <Button
+            type="button"
+            variant="default"
+            size="md"
+            radius="xl"
+            fullWidth
+            leftSection={<IconBrandGoogleFilled size={18} />}
+            loading={isRedirectingToGoogle}
+            disabled={isSubmitting}
+            onClick={continueWithGoogle}
+          >
+            Continue with Google
+          </Button>
+
+          <Divider label="or" labelPosition="center" color="#D8DDD8" />
 
           {formState === 1 && (
             <TextInput
