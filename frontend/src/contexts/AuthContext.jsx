@@ -194,12 +194,23 @@ export const AuthProvider = ({ children }) => {
 
     // Signing out in another tab removes the shared session cookie. This tab
     // forgets its access token now and is signed out on its next action.
+    // Also syncs email verification across tabs for the same account.
     useEffect(() => {
         if (!authChannel) return undefined;
         const handleMessage = (event) => {
-            if (event.data !== SIGNED_OUT_MESSAGE || !accessTokenRef.current) return;
-            dropAccessToken();
-            sessionStaleRef.current = true;
+            if (event.data === SIGNED_OUT_MESSAGE) {
+                if (!accessTokenRef.current) return;
+                dropAccessToken();
+                sessionStaleRef.current = true;
+                return;
+            }
+            if (event.data?.type === "email-verified") {
+                setUserData((prev) =>
+                    prev && String(prev.id) === String(event.data.userId)
+                        ? { ...prev, emailVerified: true }
+                        : prev
+                );
+            }
         };
         authChannel.addEventListener("message", handleMessage);
         return () => authChannel.removeEventListener("message", handleMessage);
@@ -331,6 +342,56 @@ export const AuthProvider = ({ children }) => {
         navigate(redirectTo, { replace: true });
     };
 
+    const resendVerificationEmail = async () => {
+        const request = await authRequest({
+            method: "post",
+            url: "/resend-verification",
+        });
+        return request.data;
+    };
+
+    const verifyEmailToken = useCallback(async (token) => {
+        const request = await client.post("/verify-email", { token });
+        const { verifiedUserId } = request.data || {};
+        if (verifiedUserId) {
+            // Only update local user state if the verified email belongs to
+            // the currently signed-in account (never switch accounts).
+            setUserData((prev) =>
+                prev && String(prev.id) === String(verifiedUserId)
+                    ? { ...prev, emailVerified: true }
+                    : prev
+            );
+            authChannel?.postMessage({ type: "email-verified", userId: verifiedUserId });
+        }
+        return request.data;
+    }, []);
+
+    const requestPasswordReset = useCallback(async (email) => {
+        const request = await client.post("/forgot-password", { email });
+        return request.data;
+    }, []);
+
+    const checkResetToken = useCallback(async (token) => {
+        const request = await client.post("/reset-password/check", { token });
+        return request.data;
+    }, []);
+
+    const resetPassword = useCallback(async (token, password, confirmPassword) => {
+        const request = await client.post("/reset-password", { token, password, confirmPassword });
+        clearSession();
+        authChannel?.postMessage(SIGNED_OUT_MESSAGE);
+        return request.data;
+    }, [clearSession]);
+
+    const changePassword = async (currentPassword, newPassword, confirmPassword) => {
+        const request = await authRequest({
+            method: "post",
+            url: "/change-password",
+            data: { currentPassword, newPassword, confirmPassword },
+        });
+        return request.data;
+    };
+
     const getHistoryOfUser = async () => {
         const request = await authRequest({ method: "get", url: "/get-all-activity" });
         return request.data;
@@ -356,6 +417,12 @@ export const AuthProvider = ({ children }) => {
                 handleLogin,
                 handleLogout,
                 handleLogoutAll,
+                resendVerificationEmail,
+                verifyEmailToken,
+                requestPasswordReset,
+                checkResetToken,
+                resetPassword,
+                changePassword,
                 getHistoryOfUser,
                 addToUserHistory,
             }}
