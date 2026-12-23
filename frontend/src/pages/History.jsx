@@ -3,6 +3,7 @@ import { AuthContext } from '../contexts/AuthContext';
 import { useNavigate } from 'react-router-dom';
 import { Video, Home, Calendar, Clock, ArrowRight, Inbox } from 'lucide-react';
 import withAuth from '../utils/withAuth';
+import UserMenu from '../components/UserMenu';
 
 function History() {
     const { getHistoryOfUser } = useContext(AuthContext);
@@ -67,14 +68,16 @@ function History() {
                     <h2 className="text-2xl font-bold text-white">Loop Talk</h2>
                     </div>
 
-                        {/* Back to Home Button */}
-                        <button
-                            onClick={() => navigate("/home")}
-                            className="flex items-center gap-2 px-4 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-900 transition"
-                        >
-                            <Home className="w-4 h-4" />
-                            <span className="hidden sm:inline cursor-pointer">Back to Home</span>
-                        </button>
+                        <div className="flex items-center gap-3">
+                            <button
+                                onClick={() => navigate("/home")}
+                                className="flex items-center gap-2 px-4 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-900 transition"
+                            >
+                                <Home className="w-4 h-4" />
+                                <span className="hidden sm:inline cursor-pointer">Back to Home</span>
+                            </button>
+                            <UserMenu tone="dark" />
+                        </div>
                     </div>
                 </div>
             </nav>

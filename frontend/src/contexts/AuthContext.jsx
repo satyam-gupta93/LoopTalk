@@ -207,7 +207,11 @@ export const AuthProvider = ({ children }) => {
             if (event.data?.type === "email-verified") {
                 setUserData((prev) =>
                     prev && String(prev.id) === String(event.data.userId)
-                        ? { ...prev, emailVerified: true }
+                        ? {
+                            ...prev,
+                            emailVerified: true,
+                            ...(event.data.email ? { email: event.data.email, pendingEmail: null } : {}),
+                        }
                         : prev
                 );
             }
@@ -352,16 +356,20 @@ export const AuthProvider = ({ children }) => {
 
     const verifyEmailToken = useCallback(async (token) => {
         const request = await client.post("/verify-email", { token });
-        const { verifiedUserId } = request.data || {};
+        const { verifiedUserId, email } = request.data || {};
         if (verifiedUserId) {
             // Only update local user state if the verified email belongs to
             // the currently signed-in account (never switch accounts).
             setUserData((prev) =>
                 prev && String(prev.id) === String(verifiedUserId)
-                    ? { ...prev, emailVerified: true }
+                    ? {
+                        ...prev,
+                        emailVerified: true,
+                        ...(email ? { email, pendingEmail: null } : {}),
+                    }
                     : prev
             );
-            authChannel?.postMessage({ type: "email-verified", userId: verifiedUserId });
+            authChannel?.postMessage({ type: "email-verified", userId: verifiedUserId, email });
         }
         return request.data;
     }, []);
@@ -382,6 +390,101 @@ export const AuthProvider = ({ children }) => {
         authChannel?.postMessage(SIGNED_OUT_MESSAGE);
         return request.data;
     }, [clearSession]);
+
+    const getSessions = useCallback(async () => {
+        const request = await authRequest({ method: "get", url: "/sessions" });
+        return request.data?.sessions || [];
+    }, [authRequest]);
+
+    const revokeSession = useCallback(async (sessionId) => {
+        const request = await authRequest({
+            method: "delete",
+            url: `/sessions/${encodeURIComponent(sessionId)}`,
+        });
+        return request.data;
+    }, [authRequest]);
+
+    const revokeOtherSessions = useCallback(async () => {
+        const request = await authRequest({
+            method: "post",
+            url: "/sessions/revoke-others",
+        });
+        return request.data;
+    }, [authRequest]);
+
+    const updateProfile = async ({ name, username }) => {
+        const request = await authRequest({
+            method: "patch",
+            url: "/profile",
+            data: { name, username },
+        });
+        if (request.data?.user) {
+            setUserData(request.data.user);
+        }
+        return request.data;
+    };
+
+    const deleteAccount = async ({ password, confirmation }) => {
+        const request = await authRequest({
+            method: "delete",
+            url: "/account",
+            data: { password, confirmation },
+        });
+        clearSession();
+        authChannel?.postMessage(SIGNED_OUT_MESSAGE);
+        navigate("/", {
+            replace: true,
+            state: { notice: request.data?.message || "Your account was deleted." },
+        });
+        return request.data;
+    };
+
+    const updateMeetingPreferences = async (preferences) => {
+        const request = await authRequest({
+            method: "patch",
+            url: "/profile/preferences",
+            data: preferences,
+        });
+        if (request.data?.user) {
+            setUserData(request.data.user);
+        }
+        return request.data;
+    };
+
+    const requestEmailChange = async (email) => {
+        const request = await authRequest({
+            method: "post",
+            url: "/profile/email",
+            data: { email },
+        });
+        if (request.data?.user) {
+            setUserData(request.data.user);
+        }
+        return request.data;
+    };
+
+    const updateAvatar = async (avatarDataUrl) => {
+        const request = await authRequest({
+            method: "put",
+            url: "/profile/avatar",
+            data: { avatar: avatarDataUrl },
+        });
+        if (request.data?.user) {
+            setUserData(request.data.user);
+        }
+        return request.data;
+    };
+
+    const removeAvatar = async () => {
+        const request = await authRequest({
+            method: "delete",
+            url: "/profile/avatar",
+        });
+        if (request.data?.user) {
+            setUserData(request.data.user);
+        }
+        return request.data;
+    };
 
     const setAccountPassword = async (password, confirmPassword) => {
         const request = await authRequest({
@@ -458,6 +561,15 @@ export const AuthProvider = ({ children }) => {
                 requestPasswordReset,
                 checkResetToken,
                 resetPassword,
+                getSessions,
+                revokeSession,
+                revokeOtherSessions,
+                updateProfile,
+                updateMeetingPreferences,
+                deleteAccount,
+                requestEmailChange,
+                updateAvatar,
+                removeAvatar,
                 setAccountPassword,
                 changePassword,
                 unlinkGoogle,
