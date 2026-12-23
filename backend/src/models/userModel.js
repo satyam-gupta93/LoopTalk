@@ -14,7 +14,15 @@ const userSchema = new Schema({
         partialFilterExpression: { email: { $type: "string" } }
     },
     emailVerified : {type:Boolean,default:false},
-    password:{type:String,required:true}
+    // Optional for provider-created accounts (Task 3.2); can be set later (Task 3.5).
+    password:{type:String,default:null},
+    avatar : {type:String,default:null},
+    // Google account ID ("sub") linked to this user (Feature 3).
+    googleId : {
+        type:String,
+        unique:true,
+        partialFilterExpression: { googleId: { $type: "string" } }
+    }
 })
 
 const User = mongoose.model("User",userSchema);

@@ -9,12 +9,21 @@ import {
   forgotPassword,
   checkResetToken,
   resetPassword,
+  setPassword,
   changePassword,
   logout,
   logoutAll,
   addToHistory,
   getUserHistory
 } from "../controllers/userController.js";
+import {
+  startGoogleSignIn,
+  startGoogleLink,
+  unlinkGoogle,
+  googleCallback,
+  sendPendingOAuthEmail,
+  verifyPendingOAuthEmail,
+} from "../controllers/oauthController.js";
 import { requireAuth } from "../middleware/auth.js";
 
 const UserRouter = Router();
@@ -31,7 +40,16 @@ UserRouter.post("/verify-email", verifyEmail);
 UserRouter.post("/forgot-password", forgotPassword);
 UserRouter.post("/reset-password/check", checkResetToken);
 UserRouter.post("/reset-password", resetPassword);
+UserRouter.post("/set-password", requireAuth, setPassword);
 UserRouter.post("/change-password", requireAuth, changePassword);
+
+// Google sign-in & connected account management (Tasks 3.1–3.6)
+UserRouter.get("/auth/google/start", startGoogleSignIn);
+UserRouter.get("/auth/google/link", startGoogleLink);
+UserRouter.post("/auth/google/unlink", requireAuth, unlinkGoogle);
+UserRouter.get("/auth/google/callback", googleCallback);
+UserRouter.post("/auth/google/complete-email/send", sendPendingOAuthEmail);
+UserRouter.post("/auth/google/complete-email/verify", verifyPendingOAuthEmail);
 
 UserRouter.post("/add-to-activity", requireAuth, addToHistory);
 UserRouter.get("/get-all-activity", requireAuth, getUserHistory);

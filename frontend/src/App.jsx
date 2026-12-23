@@ -11,6 +11,8 @@ import History from './pages/History.jsx';
 import VerifyEmail from './pages/VerifyEmail.jsx';
 import ForgotPassword from './pages/ForgotPassword.jsx';
 import ResetPassword from './pages/ResetPassword.jsx';
+import Profile from './pages/Profile.jsx';
+import CompleteOAuthEmail from './pages/CompleteOAuthEmail.jsx';
 
 function App() {
   return (
@@ -22,6 +24,7 @@ function App() {
         <Routes>
           <Route path='/' element={<LandingPage />} />
           <Route path='/auth' element={<Authentication />} />
+          <Route path='/auth/complete-email' element={<CompleteOAuthEmail />} />
           <Route path='/forgot-password' element={<ForgotPassword />} />
           <Route path='/reset-password' element={<ResetPassword />} />
           <Route path='/verify-email' element={<VerifyEmail />} />
@@ -31,7 +34,7 @@ function App() {
             path='/profile'
             element={
               <ProtectedRoute>
-                <Home />
+                <Profile />
               </ProtectedRoute>
             }
           />

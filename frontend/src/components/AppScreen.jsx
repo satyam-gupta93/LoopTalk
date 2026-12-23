@@ -115,7 +115,13 @@ export default function AppScreen({ children, maxWidth = 360 }) {
       ff="var(--mantine-font-family)"
       lh="var(--mantine-line-height)"
     >
-      <Stack px={{ base: 24, md: 64 }} py={40} justify="space-between" gap={48}>
+      <Stack
+        px={{ base: 24, md: 64 }}
+        py={24}
+        justify="space-between"
+        gap={24}
+        mih="100vh"
+      >
         <Link to="/" aria-label="Loop Talk home" style={{ textDecoration: 'none' }}>
           <Group gap={10}>
             <Image src="/logo_2.svg" alt="" h={28} w="auto" />
@@ -125,7 +131,8 @@ export default function AppScreen({ children, maxWidth = 360 }) {
         <Box w="100%" maw={maxWidth}>{children}</Box>
         <Text size="xs" c="#A8A29E">© {new Date().getFullYear()} LoopTalk</Text>
       </Stack>
-      <Box visibleFrom="md" h="100%">
+      {/* Photo stays pinned at full viewport height while a tall form scrolls. */}
+      <Box visibleFrom="md" pos="sticky" top={0} h="100vh" style={{ alignSelf: 'start' }}>
         <MeetingPreview />
       </Box>
     </SimpleGrid>

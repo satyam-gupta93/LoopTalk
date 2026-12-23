@@ -383,12 +383,48 @@ export const AuthProvider = ({ children }) => {
         return request.data;
     }, [clearSession]);
 
+    const setAccountPassword = async (password, confirmPassword) => {
+        const request = await authRequest({
+            method: "post",
+            url: "/set-password",
+            data: { password, confirmPassword },
+        });
+        if (request.data?.user) {
+            setUserData(request.data.user);
+        }
+        return request.data;
+    };
+
     const changePassword = async (currentPassword, newPassword, confirmPassword) => {
         const request = await authRequest({
             method: "post",
             url: "/change-password",
             data: { currentPassword, newPassword, confirmPassword },
         });
+        return request.data;
+    };
+
+    const sendOAuthCompletionEmail = async (token, email) => {
+        const request = await client.post("/auth/google/complete-email/send", { token, email });
+        return request.data;
+    };
+
+    const verifyOAuthCompletionEmail = async (token) => {
+        const request = await client.post("/auth/google/complete-email/verify", { token });
+        if (request.data?.accessToken && request.data?.user) {
+            applySession(request.data);
+        }
+        return request.data;
+    };
+
+    const unlinkGoogle = async () => {
+        const request = await authRequest({
+            method: "post",
+            url: "/auth/google/unlink",
+        });
+        if (request.data?.user) {
+            setUserData(request.data.user);
+        }
         return request.data;
     };
 
@@ -422,7 +458,11 @@ export const AuthProvider = ({ children }) => {
                 requestPasswordReset,
                 checkResetToken,
                 resetPassword,
+                setAccountPassword,
                 changePassword,
+                unlinkGoogle,
+                sendOAuthCompletionEmail,
+                verifyOAuthCompletionEmail,
                 getHistoryOfUser,
                 addToUserHistory,
             }}
