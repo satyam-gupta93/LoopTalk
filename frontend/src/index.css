@@ -12,6 +12,42 @@
 html {
   scroll-behavior: smooth;
 }
+
+/* Mantine's global styles set body colors and fonts for the whole app.
+   The older Tailwind pages were built on browser defaults, so those are
+   restored here; Mantine screens get their look from AppScreen instead. */
+:root[data-mantine-color-scheme] {
+  color-scheme: light;
+}
+
+body {
+  background-color: #fff;
+  color: #000;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+/* Inputs on Mantine screens: white surface, subtle border, brand-green focus. */
+.lt-input {
+  background-color: #FFFFFF;
+  border: 1px solid #D8DDD8;
+  color: #1C1917;
+}
+
+.lt-input::placeholder {
+  color: #9CA3AF;
+}
+
+.lt-input:focus,
+.lt-input:focus-within {
+  background-color: #FFFFFF;
+  border-color: #15803D;
+}
+
+.lt-input[data-error] {
+  border-color: var(--mantine-color-red-7);
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

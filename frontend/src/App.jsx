@@ -4,9 +4,13 @@ import LandingPage from './pages/LandingPage.jsx';
 import Authentication from './pages/Authentication.jsx';
 import { AuthProvider } from './contexts/AuthContext';
 import ProtectedRoute from './components/ProtectedRoute.jsx';
+import VerifyEmailBanner from './components/VerifyEmailBanner.jsx';
 import VideoMeet from './pages/VideoMeet';
 import Home from './pages/Home.jsx';
 import History from './pages/History.jsx';
+import VerifyEmail from './pages/VerifyEmail.jsx';
+import ForgotPassword from './pages/ForgotPassword.jsx';
+import ResetPassword from './pages/ResetPassword.jsx';
 
 function App() {
   return (
@@ -14,9 +18,13 @@ function App() {
       <Router>
         {/* Wrap routes with AuthProvider  */}
         <AuthProvider>
+        <VerifyEmailBanner />
         <Routes>
           <Route path='/' element={<LandingPage />} />
           <Route path='/auth' element={<Authentication />} />
+          <Route path='/forgot-password' element={<ForgotPassword />} />
+          <Route path='/reset-password' element={<ResetPassword />} />
+          <Route path='/verify-email' element={<VerifyEmail />} />
           <Route path='/home' element={<Home />} />
           <Route path='/history' element={<History/>} />
           <Route

@@ -1,8 +1,19 @@
 import { User } from "../models/userModel.js";
 import { Meeting } from "../models/meetingModel.js";
 import { Session } from "../models/sessionModel.js";
+import { LoginAttempt } from "../models/loginAttemptModel.js";
+import { VerificationToken } from "../models/verificationTokenModel.js";
+import { PasswordResetToken } from "../models/passwordResetTokenModel.js";
+import crypto from "crypto";
 import httpStatus from "http-status";
 import bcrypt from "bcrypt";
+import {
+  buildResetPasswordUrl,
+  buildVerifyEmailUrl,
+  sendPasswordChangedEmail,
+  sendPasswordResetEmail,
+  sendVerificationEmail,
+} from "../utils/email.js";
 import {
   SESSION_COOKIE_NAME,
   clearSessionCookie,
@@ -34,6 +45,127 @@ const COMMON_PASSWORDS = new Set([
 ]);
 
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Password rules shared by sign-up (Task 1.1) and password reset (Task 2.6).
+const getPasswordError = (password, username) => {
+  if (!password) return "Password is required";
+  if (password.length < 8 || password.length > 128) return "Password must be 8 to 128 characters";
+  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+    return "Password must include at least one letter and one number";
+  }
+  if (COMMON_PASSWORDS.has(password.toLowerCase())) {
+    return "Password is too common. Choose a less common password.";
+  }
+  if (username && password.toLowerCase() === username.toLowerCase()) {
+    return "Password must not be the same as your username";
+  }
+  return null;
+};
+
+// Task 2.1: uniform sign-in failure message and cost-10 dummy hash so
+// non-existent accounts take the same time as wrong-password checks.
+const INVALID_CREDENTIALS_MESSAGE = "Invalid username or password.";
+const DUMMY_PASSWORD_HASH = "$2b$10$CwTycUXWue0Thq9StjUM0uJ8K7p0kG8p0kG8p0kG8p0kG8p0kG8p0";
+
+// Task 2.2: 5 failed attempts within 15 minutes locks sign-in for 15 minutes.
+const LOCKOUT_WINDOW_MS = 15 * 60 * 1000;
+const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
+const MAX_FAILED_ATTEMPTS = 5;
+
+// Task 2.3: verification email resend cooldown (1 minute) and token lifetime (24h).
+const VERIFY_RESEND_COOLDOWN_MS = 60 * 1000;
+const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+
+// Task 2.5: password reset resend cooldown (1 minute) and token lifetime (30 min).
+const RESET_RESEND_COOLDOWN_MS = 60 * 1000;
+const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
+const FORGOT_PASSWORD_MESSAGE =
+  "If an account exists for this email, we've sent a reset link.";
+// Tracks cooldown per normalized email so non-existent emails follow the exact
+// same 1-minute rule without revealing account existence.
+const resetCooldownByEmail = new Map();
+
+const issueVerificationEmail = async (user, { enforceCooldown = true } = {}) => {
+  if (!user?.email) {
+    return { sent: false, reason: "no-email" };
+  }
+
+  const now = Date.now();
+  if (enforceCooldown) {
+    const latest = await VerificationToken.findOne({ userId: user._id })
+      .sort({ createdAt: -1 });
+    if (latest) {
+      const elapsed = now - latest.createdAt.getTime();
+      if (elapsed < VERIFY_RESEND_COOLDOWN_MS) {
+        return {
+          sent: false,
+          rateLimited: true,
+          retryAfterSeconds: Math.max(
+            1,
+            Math.ceil((VERIFY_RESEND_COOLDOWN_MS - elapsed) / 1000)
+          ),
+        };
+      }
+    }
+  }
+
+  const rawToken = crypto.randomBytes(32).toString("hex");
+  await VerificationToken.create({
+    userId: user._id,
+    email: user.email,
+    tokenHash: hashToken(rawToken),
+    expiresAt: new Date(now + VERIFY_TOKEN_TTL_MS),
+  });
+
+  await sendVerificationEmail({
+    to: user.email,
+    name: user.name,
+    verifyUrl: buildVerifyEmailUrl(rawToken),
+  });
+
+  return { sent: true, retryAfterSeconds: Math.ceil(VERIFY_RESEND_COOLDOWN_MS / 1000) };
+};
+
+const formatCountdown = (seconds) => {
+  const safe = Math.max(0, Math.ceil(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+};
+
+const recordFailedAttempt = async (key, userId, now) => {
+  const cutoff = now.getTime() - LOCKOUT_WINDOW_MS;
+  const existing = await LoginAttempt.findOne({ key });
+  const recentAttempts = (existing?.attempts || []).filter(
+    (ts) => ts.getTime() > cutoff
+  );
+  recentAttempts.push(now);
+
+  const lockedUntil =
+    recentAttempts.length >= MAX_FAILED_ATTEMPTS
+      ? new Date(now.getTime() + LOCKOUT_DURATION_MS)
+      : null;
+
+  const expiresAt = new Date(
+    Math.max(
+      now.getTime() + LOCKOUT_WINDOW_MS,
+      lockedUntil ? lockedUntil.getTime() : 0
+    ) + 5 * 60 * 1000
+  );
+
+  await LoginAttempt.findOneAndUpdate(
+    { key },
+    {
+      $set: {
+        userId: userId || existing?.userId || null,
+        attempts: recentAttempts,
+        lockedUntil,
+        expiresAt,
+      },
+    },
+    { upsert: true }
+  );
+};
 
 // REGISTER (Task 1.1: sign-up form and account creation)
 const register = async (req, res) => {
@@ -67,16 +199,9 @@ const register = async (req, res) => {
     errors.email = "Enter a valid email address";
   }
 
-  if (!password) {
-    errors.password = "Password is required";
-  } else if (password.length < 8 || password.length > 128) {
-    errors.password = "Password must be 8 to 128 characters";
-  } else if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
-    errors.password = "Password must include at least one letter and one number";
-  } else if (COMMON_PASSWORDS.has(password.toLowerCase())) {
-    errors.password = "Password is too common. Choose a less common password.";
-  } else if (username && password.toLowerCase() === username.toLowerCase()) {
-    errors.password = "Password must not be the same as your username";
+  const passwordError = getPasswordError(password, username);
+  if (passwordError) {
+    errors.password = passwordError;
   }
 
   if (Object.keys(errors).length > 0) {
@@ -121,6 +246,13 @@ const register = async (req, res) => {
     });
 
     await newUser.save();
+
+    // Task 2.3: send verification email right after sign-up.
+    try {
+      await issueVerificationEmail(newUser, { enforceCooldown: false });
+    } catch (emailErr) {
+      console.error("Initial verification email failed:", emailErr);
+    }
 
     // A new account starts a remembered session, like the default sign-in.
     const { session, sessionToken } = await createSession(newUser, { rememberMe: true, req });
@@ -186,20 +318,51 @@ const login = async (req, res) => {
       : { username: new RegExp(`^${escapeRegExp(identifier)}$`, "i") };
 
     const user = await User.findOne(query);
-    if (!user) {
-      return res.status(httpStatus.UNAUTHORIZED).json({
+    const now = new Date();
+    const idKey = `id:${identifier.toLowerCase()}`;
+    const keys = user ? [idKey, `uid:${user._id}`] : [idKey];
+
+    // Check active lockout before verifying password so the 6th attempt is
+    // blocked even with the correct password (Task 2.2).
+    const activeLocks = await LoginAttempt.find({
+      key: { $in: keys },
+      lockedUntil: { $gt: now },
+    });
+    if (activeLocks.length > 0) {
+      const latestLock = activeLocks.reduce((max, rec) =>
+        rec.lockedUntil > max ? rec.lockedUntil : max,
+        activeLocks[0].lockedUntil
+      );
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((latestLock.getTime() - now.getTime()) / 1000)
+      );
+      return res.status(httpStatus.TOO_MANY_REQUESTS).json({
         success: false,
-        message: "Invalid username or password",
+        code: "LOGIN_LOCKED",
+        retryAfterSeconds,
+        lockedUntil: latestLock.toISOString(),
+        message: `Too many attempts. Try again in ${formatCountdown(retryAfterSeconds)}`,
       });
     }
 
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) {
+    // Always run bcrypt.compare (using a dummy hash if no account exists or
+    // has no password) so response timing cannot reveal whether an account exists.
+    const hashToCompare = user?.password || DUMMY_PASSWORD_HASH;
+    const isMatch = await bcrypt.compare(password, hashToCompare);
+
+    if (!user || !user.password || !isMatch) {
+      await Promise.all(keys.map((key) => recordFailedAttempt(key, user?._id || null, now)));
       return res.status(httpStatus.UNAUTHORIZED).json({
         success: false,
-        message: "Invalid username or password",
+        message: INVALID_CREDENTIALS_MESSAGE,
       });
     }
+
+    // Successful sign-in resets the failure count for this account.
+    await LoginAttempt.deleteMany({
+      $or: [{ key: { $in: keys } }, { userId: user._id }],
+    });
 
     const remember = rememberMe !== false;
     const { session, sessionToken } = await createSession(user, { rememberMe: remember, req });
@@ -286,6 +449,366 @@ const refreshSession = async (req, res) => {
 
 const getMe = async (req, res) =>
   res.status(httpStatus.OK).json({ success: true, user: publicUser(req.user) });
+
+// RESEND VERIFICATION EMAIL (Task 2.3: allowed at most once per minute)
+const resendVerification = async (req, res) => {
+  try {
+    if (req.user.emailVerified) {
+      return res.status(httpStatus.OK).json({
+        success: true,
+        alreadyVerified: true,
+        message: "Your email is already verified.",
+      });
+    }
+
+    const result = await issueVerificationEmail(req.user, { enforceCooldown: true });
+    if (result.rateLimited) {
+      return res.status(httpStatus.TOO_MANY_REQUESTS).json({
+        success: false,
+        code: "RESEND_COOLDOWN",
+        retryAfterSeconds: result.retryAfterSeconds,
+        message: `Please wait ${result.retryAfterSeconds}s before requesting another email.`,
+      });
+    }
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      retryAfterSeconds: result.retryAfterSeconds,
+      message: "Verification email sent. Please check your inbox.",
+    });
+  } catch (error) {
+    console.error("Resend verification error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// VERIFY EMAIL (Task 2.4: one-time link completion, never switches active session)
+const verifyEmail = async (req, res) => {
+  const { token } = req.body || {};
+  if (typeof token !== "string" || !token.trim()) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      code: "INVALID_TOKEN",
+      message: "This link has expired or was already used",
+    });
+  }
+
+  try {
+    const now = new Date();
+    const record = await VerificationToken.findOneAndUpdate(
+      { tokenHash: hashToken(token.trim()), usedAt: null, expiresAt: { $gt: now } },
+      { $set: { usedAt: now } },
+      { new: true }
+    );
+
+    if (!record) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        code: "INVALID_TOKEN",
+        message: "This link has expired or was already used",
+      });
+    }
+
+    const user = await User.findById(record.userId);
+    if (!user) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        code: "INVALID_TOKEN",
+        message: "This link has expired or was already used",
+      });
+    }
+
+    user.emailVerified = true;
+    await user.save();
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      verifiedUserId: String(user._id),
+      email: record.email,
+      message: "Email verified successfully.",
+    });
+  } catch (error) {
+    console.error("Verify email error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// FORGOT PASSWORD (Task 2.5: uniform response, 1-minute resend cooldown)
+const forgotPassword = async (req, res) => {
+  const { email: rawEmail } = req.body || {};
+  const email = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+
+  if (!email) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Please fix the errors below",
+      errors: { email: "Email is required" },
+    });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Please fix the errors below",
+      errors: { email: "Enter a valid email address" },
+    });
+  }
+
+  const now = Date.now();
+  const lastSentAt = resetCooldownByEmail.get(email) || 0;
+  const elapsed = now - lastSentAt;
+  if (elapsed < RESET_RESEND_COOLDOWN_MS) {
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((RESET_RESEND_COOLDOWN_MS - elapsed) / 1000)
+    );
+    return res.status(httpStatus.TOO_MANY_REQUESTS).json({
+      success: false,
+      code: "RESEND_COOLDOWN",
+      retryAfterSeconds,
+      message: `Please wait ${retryAfterSeconds}s before requesting another link.`,
+    });
+  }
+  resetCooldownByEmail.set(email, now);
+
+  try {
+    const user = await User.findOne({ email });
+    // Verification is required for account recovery (Task 2.3).
+    if (user && user.emailVerified) {
+      const nowDate = new Date(now);
+      // Only the newest reset link works (Task 2.6).
+      await PasswordResetToken.updateMany(
+        { userId: user._id, usedAt: null },
+        { $set: { usedAt: nowDate } }
+      );
+
+      const rawToken = crypto.randomBytes(32).toString("hex");
+      await PasswordResetToken.create({
+        userId: user._id,
+        email: user.email,
+        tokenHash: hashToken(rawToken),
+        expiresAt: new Date(now + RESET_TOKEN_TTL_MS),
+      });
+
+      try {
+        await sendPasswordResetEmail({
+          to: user.email,
+          name: user.name,
+          resetUrl: buildResetPasswordUrl(rawToken),
+        });
+      } catch (emailErr) {
+        console.error("Password reset email failed:", emailErr);
+      }
+    }
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      retryAfterSeconds: Math.ceil(RESET_RESEND_COOLDOWN_MS / 1000),
+      message: FORGOT_PASSWORD_MESSAGE,
+    });
+  } catch (error) {
+    console.error("Forgot password error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+const LINK_EXPIRED_MESSAGE = "This link has expired or was already used";
+
+const linkExpired = (res) =>
+  res.status(httpStatus.BAD_REQUEST).json({
+    success: false,
+    code: "INVALID_TOKEN",
+    message: LINK_EXPIRED_MESSAGE,
+  });
+
+const findUsableResetToken = (token) =>
+  PasswordResetToken.findOne({
+    tokenHash: hashToken(token),
+    usedAt: null,
+    expiresAt: { $gt: new Date() },
+  });
+
+// CHECK RESET LINK (Task 2.6: lets the page show the expired state on open)
+const checkResetToken = async (req, res) => {
+  const { token } = req.body || {};
+  if (typeof token !== "string" || !token.trim()) return linkExpired(res);
+  try {
+    const record = await findUsableResetToken(token.trim());
+    if (!record) return linkExpired(res);
+    return res.status(httpStatus.OK).json({ success: true });
+  } catch (error) {
+    console.error("Check reset token error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// RESET PASSWORD (Task 2.6: valid 30 minutes, usable once, newest link only)
+const resetPassword = async (req, res) => {
+  const { token, password: rawPassword, confirmPassword: rawConfirm } = req.body || {};
+  if (typeof token !== "string" || !token.trim()) return linkExpired(res);
+  const password = typeof rawPassword === "string" ? rawPassword : "";
+  const confirmPassword = typeof rawConfirm === "string" ? rawConfirm : "";
+
+  try {
+    const record = await findUsableResetToken(token.trim());
+    if (!record) return linkExpired(res);
+
+    const user = await User.findById(record.userId);
+    if (!user) return linkExpired(res);
+
+    const errors = {};
+    const passwordError = getPasswordError(password, user.username);
+    if (passwordError) errors.password = passwordError;
+    if (!confirmPassword) {
+      errors.confirmPassword = "Please confirm your password";
+    } else if (password && confirmPassword !== password) {
+      errors.confirmPassword = "Passwords do not match";
+    }
+    if (Object.keys(errors).length > 0) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Please fix the errors below",
+        errors,
+      });
+    }
+
+    // Claim the token atomically so a double submit can't use it twice.
+    const claimed = await PasswordResetToken.findOneAndUpdate(
+      { _id: record._id, usedAt: null },
+      { $set: { usedAt: new Date() } }
+    );
+    if (!claimed) return linkExpired(res);
+
+    user.password = await bcrypt.hash(password, 10);
+    await user.save();
+
+    // Task 2.7: sign out everywhere, clear any lockout, and send security email.
+    await revokeAllUserSessions(user._id, "password-reset");
+    const lockoutKeys = [`uid:${user._id}`];
+    if (user.email) lockoutKeys.push(`id:${user.email.toLowerCase()}`);
+    if (user.username) lockoutKeys.push(`id:${user.username.toLowerCase()}`);
+    await LoginAttempt.deleteMany({
+      $or: [{ userId: user._id }, { key: { $in: lockoutKeys } }],
+    });
+    clearSessionCookie(res);
+
+    if (user.email) {
+      try {
+        await sendPasswordChangedEmail({ to: user.email, name: user.name });
+      } catch (emailErr) {
+        console.error("Password changed security email failed:", emailErr);
+      }
+    }
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: "Your password has been reset and you've been signed out on all devices. Please sign in with your new password.",
+    });
+  } catch (error) {
+    console.error("Reset password error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// CHANGE PASSWORD (Task 2.7: signed-in change; signs out all OTHER devices only)
+const changePassword = async (req, res) => {
+  const {
+    currentPassword: rawCurrent,
+    newPassword: rawNew,
+    confirmPassword: rawConfirm,
+  } = req.body || {};
+
+  const currentPassword = typeof rawCurrent === "string" ? rawCurrent : "";
+  const newPassword = typeof rawNew === "string" ? rawNew : "";
+  const confirmPassword = typeof rawConfirm === "string" ? rawConfirm : "";
+
+  const errors = {};
+  if (!currentPassword) {
+    errors.currentPassword = "Current password is required";
+  }
+  const newPasswordError = getPasswordError(newPassword, req.user.username);
+  if (newPasswordError) {
+    errors.newPassword = newPasswordError;
+  }
+  if (!confirmPassword) {
+    errors.confirmPassword = "Please confirm your new password";
+  } else if (newPassword && confirmPassword !== newPassword) {
+    errors.confirmPassword = "Passwords do not match";
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Please fix the errors below",
+      errors,
+    });
+  }
+
+  try {
+    const user = req.user;
+    const currentMatches = user.password
+      ? await bcrypt.compare(currentPassword, user.password)
+      : false;
+    if (!currentMatches) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Please fix the errors below",
+        errors: { currentPassword: "Current password is incorrect." },
+      });
+    }
+
+    const sameAsCurrent = await bcrypt.compare(newPassword, user.password);
+    if (sameAsCurrent) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Please fix the errors below",
+        errors: { newPassword: "New password must be different from your current password." },
+      });
+    }
+
+    user.password = await bcrypt.hash(newPassword, 10);
+    await user.save();
+
+    // Sign out every OTHER device while keeping this device signed in.
+    await Session.updateMany(
+      { userId: user._id, _id: { $ne: req.authSession._id }, revokedAt: null },
+      { $set: { revokedAt: new Date(), revokedReason: "password-change" } }
+    );
+
+    if (user.email) {
+      try {
+        await sendPasswordChangedEmail({ to: user.email, name: user.name });
+      } catch (emailErr) {
+        console.error("Password changed security email failed:", emailErr);
+      }
+    }
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: "Password updated. All other devices have been signed out.",
+    });
+  } catch (error) {
+    console.error("Change password error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
 
 // LOGOUT (ends only this device's session)
 const logout = async (req, res) => {
@@ -374,4 +897,4 @@ const addToHistory = async (req, res) => {
 
 
 
-export { login, register, refreshSession, getMe, logout, logoutAll, getUserHistory, addToHistory }
+export { login, register, refreshSession, getMe, resendVerification, verifyEmail, forgotPassword, checkResetToken, resetPassword, changePassword, logout, logoutAll, getUserHistory, addToHistory }
