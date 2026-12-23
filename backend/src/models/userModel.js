@@ -14,6 +14,8 @@ const userSchema = new Schema({
         partialFilterExpression: { email: { $type: "string" } }
     },
     emailVerified : {type:Boolean,default:false},
+    // Pending new email awaiting verification (Task 4.3); active email stays unchanged until verified.
+    pendingEmail : {type:String,trim:true,lowercase:true,default:null},
     // Optional for provider-created accounts (Task 3.2); can be set later (Task 3.5).
     password:{type:String,default:null},
     avatar : {type:String,default:null},
@@ -22,7 +24,13 @@ const userSchema = new Schema({
         type:String,
         unique:true,
         partialFilterExpression: { googleId: { $type: "string" } }
-    }
+    },
+    // Meeting defaults applied on the pre-join screen (Task 4.7 / Feature 11).
+    meetingPreferences : {
+        defaultDisplayName: { type: String, trim: true, default: "" },
+        joinMuted: { type: Boolean, default: false },
+        joinCameraOff: { type: Boolean, default: false },
+    },
 })
 
 const User = mongoose.model("User",userSchema);

@@ -4,6 +4,15 @@ import {
   register,
   refreshSession,
   getMe,
+  getSessions,
+  revokeSession,
+  revokeOtherSessions,
+  updateProfile,
+  updateMeetingPreferences,
+  deleteAccount,
+  requestEmailChange,
+  updateAvatar,
+  removeAvatar,
   resendVerification,
   verifyEmail,
   forgotPassword,
@@ -35,6 +44,15 @@ UserRouter.post("/refresh", refreshSession);
 UserRouter.post("/logout", logout);
 UserRouter.post("/logout-all", requireAuth, logoutAll);
 UserRouter.get("/me", requireAuth, getMe);
+UserRouter.get("/sessions", requireAuth, getSessions);
+UserRouter.post("/sessions/revoke-others", requireAuth, revokeOtherSessions);
+UserRouter.delete("/sessions/:sessionId", requireAuth, revokeSession);
+UserRouter.patch("/profile", requireAuth, updateProfile);
+UserRouter.patch("/profile/preferences", requireAuth, updateMeetingPreferences);
+UserRouter.delete("/account", requireAuth, deleteAccount);
+UserRouter.post("/profile/email", requireAuth, requestEmailChange);
+UserRouter.put("/profile/avatar", requireAuth, updateAvatar);
+UserRouter.delete("/profile/avatar", requireAuth, removeAvatar);
 UserRouter.post("/resend-verification", requireAuth, resendVerification);
 UserRouter.post("/verify-email", verifyEmail);
 UserRouter.post("/forgot-password", forgotPassword);

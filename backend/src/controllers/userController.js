@@ -1,6 +1,6 @@
 import { User } from "../models/userModel.js";
 import { Meeting } from "../models/meetingModel.js";
-import { Session } from "../models/sessionModel.js";
+import { RetiredSessionToken, Session } from "../models/sessionModel.js";
 import { LoginAttempt } from "../models/loginAttemptModel.js";
 import { VerificationToken } from "../models/verificationTokenModel.js";
 import { PasswordResetToken } from "../models/passwordResetTokenModel.js";
@@ -521,14 +521,41 @@ const verifyEmail = async (req, res) => {
       });
     }
 
+    // Task 4.3: if this token is for a pending email change, verify uniqueness
+    // and switch the active email now.
+    const isEmailChange = record.email && record.email !== user.email;
+    if (isEmailChange) {
+      if (user.pendingEmail !== record.email) {
+        return res.status(httpStatus.BAD_REQUEST).json({
+          success: false,
+          code: "INVALID_TOKEN",
+          message: "This link has expired or was already used",
+        });
+      }
+      const taken = await User.exists({
+        _id: { $ne: user._id },
+        email: record.email,
+      });
+      if (taken) {
+        return res.status(httpStatus.CONFLICT).json({
+          success: false,
+          message: "An account with this email already exists.",
+        });
+      }
+      user.email = record.email;
+      user.pendingEmail = null;
+    }
+
     user.emailVerified = true;
     await user.save();
 
     return res.status(httpStatus.OK).json({
       success: true,
       verifiedUserId: String(user._id),
-      email: record.email,
-      message: "Email verified successfully.",
+      email: user.email,
+      message: isEmailChange
+        ? "Email address updated and verified."
+        : "Email verified successfully.",
     });
   } catch (error) {
     console.error("Verify email error:", error);
@@ -725,6 +752,458 @@ const resetPassword = async (req, res) => {
 };
 
 // CHANGE PASSWORD (Task 2.7: signed-in change; signs out all OTHER devices only)
+const parseUserAgent = (ua = "") => {
+  const s = String(ua);
+  const deviceType = /ipad|tablet/i.test(s)
+    ? "Tablet"
+    : /mobi|android|iphone|ipod/i.test(s)
+      ? "Mobile"
+      : "Desktop";
+
+  let browser = "Browser";
+  if (/edg\//i.test(s)) browser = "Edge";
+  else if (/opr\/|opera/i.test(s)) browser = "Opera";
+  else if (/chrome|crios/i.test(s) && !/edg\//i.test(s)) browser = "Chrome";
+  else if (/firefox|fxios/i.test(s)) browser = "Firefox";
+  else if (/safari/i.test(s) && !/chrome|crios/i.test(s)) browser = "Safari";
+
+  return { deviceType, browser };
+};
+
+const formatApproxLocation = (ip = "") => {
+  const cleaned = String(ip || "").replace(/^::ffff:/, "").trim();
+  if (
+    !cleaned ||
+    cleaned === "::1" ||
+    cleaned === "127.0.0.1" ||
+    cleaned.startsWith("192.168.") ||
+    cleaned.startsWith("10.") ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(cleaned)
+  ) {
+    return "Local network";
+  }
+  return `IP ${cleaned}`;
+};
+
+// GET SESSIONS (Task 4.5: list all active sessions for the signed-in user)
+const getSessions = async (req, res) => {
+  try {
+    const now = new Date();
+    const currentId = String(req.authSession._id);
+    const sessions = await Session.find({
+      userId: req.user._id,
+      revokedAt: null,
+      expiresAt: { $gt: now },
+    }).sort({ lastActiveAt: -1 });
+
+    const list = sessions
+      .map((s) => {
+        const { deviceType, browser } = parseUserAgent(s.userAgent);
+        return {
+          id: String(s._id),
+          deviceType,
+          browser,
+          location: formatApproxLocation(s.ip),
+          createdAt: s.createdAt,
+          lastActiveAt: s.lastActiveAt || s.createdAt,
+          isCurrent: String(s._id) === currentId,
+        };
+      })
+      .sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent));
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      sessions: list,
+    });
+  } catch (error) {
+    console.error("Get sessions error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Could not load sessions.",
+    });
+  }
+};
+
+// REVOKE SINGLE SESSION (Task 4.6: remotely end another session)
+const revokeSession = async (req, res) => {
+  const { sessionId } = req.params;
+  if (!sessionId || !/^[a-fA-F0-9]{24}$/.test(sessionId)) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Invalid session ID.",
+    });
+  }
+  if (String(sessionId) === String(req.authSession._id)) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Use Sign out in the header to end this device's session.",
+    });
+  }
+
+  try {
+    await Session.findOneAndUpdate(
+      { _id: sessionId, userId: req.user._id, revokedAt: null },
+      { $set: { revokedAt: new Date(), revokedReason: "remote-logout" } }
+    );
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: "Session signed out.",
+    });
+  } catch (error) {
+    console.error("Revoke session error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Could not sign out that session. Please try again.",
+    });
+  }
+};
+
+// REVOKE ALL OTHER SESSIONS (Task 4.6: keep current device signed in)
+const revokeOtherSessions = async (req, res) => {
+  try {
+    const result = await Session.updateMany(
+      { userId: req.user._id, _id: { $ne: req.authSession._id }, revokedAt: null },
+      { $set: { revokedAt: new Date(), revokedReason: "remote-logout-all" } }
+    );
+    return res.status(httpStatus.OK).json({
+      success: true,
+      revokedCount: result.modifiedCount || 0,
+      message: "Signed out of all other devices.",
+    });
+  } catch (error) {
+    console.error("Revoke other sessions error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Could not sign out of other devices. Please try again.",
+    });
+  }
+};
+
+// UPDATE PROFILE (Task 4.1: edit full name and username)
+const updateProfile = async (req, res) => {
+  const rawName = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const rawUsername = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+
+  const errors = {};
+  if (!rawName) {
+    errors.name = "Full name is required";
+  } else if (rawName.length < 2 || rawName.length > 50) {
+    errors.name = "Full name must be 2 to 50 characters";
+  }
+
+  if (!rawUsername) {
+    errors.username = "Username is required";
+  } else if (!/^[A-Za-z0-9_]{3,30}$/.test(rawUsername)) {
+    errors.username =
+      "Username must be 3 to 30 characters (letters, numbers, and underscores only)";
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Please fix the errors below",
+      errors,
+    });
+  }
+
+  try {
+    const user = req.user;
+    if (rawUsername.toLowerCase() !== user.username.toLowerCase()) {
+      const taken = await User.exists({
+        _id: { $ne: user._id },
+        username: { $regex: new RegExp(`^${escapeRegExp(rawUsername)}$`, "i") },
+      });
+      if (taken) {
+        return res.status(httpStatus.CONFLICT).json({
+          success: false,
+          message: "Username is already taken",
+          errors: { username: "Username is already taken" },
+        });
+      }
+    }
+
+    user.name = rawName;
+    user.username = rawUsername;
+    await user.save();
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: "Profile updated.",
+      user: publicUser(user),
+    });
+  } catch (error) {
+    if (error?.code === 11000 && (error.keyPattern?.username || error.keyValue?.username)) {
+      return res.status(httpStatus.CONFLICT).json({
+        success: false,
+        message: "Username is already taken",
+        errors: { username: "Username is already taken" },
+      });
+    }
+    console.error("Update profile error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// DELETE ACCOUNT (Task 4.8: permanently remove account after password/provider re-auth + DELETE)
+const deleteAccount = async (req, res) => {
+  const confirmation =
+    typeof req.body?.confirmation === "string" ? req.body.confirmation.trim() : "";
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+  const errors = {};
+  if (confirmation !== "DELETE") {
+    errors.confirmation = "Type DELETE to confirm";
+  }
+
+  const user = req.user;
+  if (user.password) {
+    if (!password) {
+      errors.password = "Password is required";
+    }
+  } else {
+    // Provider-only account: require recent re-verification cookie (set by /auth/google/reauth-delete)
+    // or a fresh session created within the last 5 minutes.
+    const reauthCookie = req.cookies?.lt_delete_reauth;
+    const isFreshSession =
+      req.authSession?.createdAt &&
+      Date.now() - req.authSession.createdAt.getTime() <= 5 * 60 * 1000;
+    if (reauthCookie !== String(user._id) && !isFreshSession) {
+      errors.reauth = "Please re-verify with Google before deleting your account.";
+    }
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Please fix the errors below",
+      errors,
+    });
+  }
+
+  try {
+    if (user.password) {
+      const matches = await bcrypt.compare(password, user.password);
+      if (!matches) {
+        return res.status(httpStatus.BAD_REQUEST).json({
+          success: false,
+          message: "Please fix the errors below",
+          errors: { password: "Password is incorrect." },
+        });
+      }
+    }
+
+    // Replace username in meeting records with "Deleted user".
+    await Meeting.updateMany(
+      { user_id: user.username },
+      { $set: { user_id: "Deleted user" } }
+    );
+
+    // Clean up all sessions, tokens, and lockout records.
+    await Promise.all([
+      Session.deleteMany({ userId: user._id }),
+      RetiredSessionToken.deleteMany({ userId: user._id }),
+      LoginAttempt.deleteMany({ userId: user._id }),
+      VerificationToken.deleteMany({ userId: user._id }),
+      PasswordResetToken.deleteMany({ userId: user._id }),
+    ]);
+
+    await User.deleteOne({ _id: user._id });
+
+    clearSessionCookie(res);
+    res.clearCookie("lt_delete_reauth", { path: "/api/user" });
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: "Your account was deleted.",
+    });
+  } catch (error) {
+    console.error("Delete account error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Could not delete account. Please try again.",
+    });
+  }
+};
+
+// UPDATE MEETING PREFERENCES (Task 4.7: default display name, mic off, camera off)
+const updateMeetingPreferences = async (req, res) => {
+  const rawDisplayName =
+    typeof req.body?.defaultDisplayName === "string"
+      ? req.body.defaultDisplayName.trim()
+      : "";
+  const joinMuted = Boolean(req.body?.joinMuted);
+  const joinCameraOff = Boolean(req.body?.joinCameraOff);
+
+  if (rawDisplayName && (rawDisplayName.length < 2 || rawDisplayName.length > 50)) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Please fix the errors below",
+      errors: {
+        defaultDisplayName: "Display name must be 2 to 50 characters",
+      },
+    });
+  }
+
+  try {
+    const user = req.user;
+    user.meetingPreferences = {
+      defaultDisplayName: rawDisplayName,
+      joinMuted,
+      joinCameraOff,
+    };
+    await user.save();
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: "Meeting preferences saved.",
+      user: publicUser(user),
+    });
+  } catch (error) {
+    console.error("Update meeting preferences error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Could not save meeting preferences. Please try again.",
+    });
+  }
+};
+
+// REQUEST EMAIL CHANGE (Task 4.3: verify new email before switching active email)
+const requestEmailChange = async (req, res) => {
+  const newEmail =
+    typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+
+  const errors = {};
+  if (!newEmail) {
+    errors.email = "Email is required";
+  } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) {
+    errors.email = "Enter a valid email address";
+  } else if (req.user.email && newEmail === req.user.email.toLowerCase()) {
+    errors.email = "New email must be different from your current email";
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Please fix the errors below",
+      errors,
+    });
+  }
+
+  try {
+    const user = req.user;
+    const taken = await User.exists({
+      _id: { $ne: user._id },
+      email: newEmail,
+    });
+    if (taken) {
+      return res.status(httpStatus.CONFLICT).json({
+        success: false,
+        message: "An account with this email already exists",
+        errors: { email: "An account with this email already exists" },
+      });
+    }
+
+    // Invalidate any previous unused email-change tokens for this user.
+    const now = Date.now();
+    await VerificationToken.updateMany(
+      { userId: user._id, usedAt: null, email: { $ne: user.email } },
+      { $set: { usedAt: new Date(now) } }
+    );
+
+    const rawToken = crypto.randomBytes(32).toString("hex");
+    await VerificationToken.create({
+      userId: user._id,
+      email: newEmail,
+      tokenHash: hashToken(rawToken),
+      expiresAt: new Date(now + VERIFY_TOKEN_TTL_MS),
+    });
+
+    user.pendingEmail = newEmail;
+    await user.save();
+
+    await sendVerificationEmail({
+      to: newEmail,
+      name: user.name,
+      verifyUrl: buildVerifyEmailUrl(rawToken),
+    });
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: `Verification link sent to ${newEmail}. Your current email stays active until verified.`,
+      user: publicUser(user),
+    });
+  } catch (error) {
+    console.error("Request email change error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Could not send verification email. Please try again.",
+    });
+  }
+};
+
+// UPDATE AVATAR (Task 4.2: upload cropped JPG/PNG/WebP up to 2 MB)
+const AVATAR_DATA_URL_REGEX = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/;
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+
+const updateAvatar = async (req, res) => {
+  const avatar = typeof req.body?.avatar === "string" ? req.body.avatar.trim() : "";
+  const match = AVATAR_DATA_URL_REGEX.exec(avatar);
+  if (!match) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "Unsupported file",
+    });
+  }
+
+  const byteLength = Buffer.byteLength(match[2], "base64");
+  if (byteLength > MAX_AVATAR_BYTES) {
+    return res.status(httpStatus.BAD_REQUEST).json({
+      success: false,
+      message: "File too large (max 2 MB).",
+    });
+  }
+
+  try {
+    const user = req.user;
+    user.avatar = avatar;
+    await user.save();
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: "Profile picture updated.",
+      user: publicUser(user),
+    });
+  } catch (error) {
+    console.error("Update avatar error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Could not save profile picture. Please try again.",
+    });
+  }
+};
+
+// REMOVE AVATAR (Task 4.2: revert to initials avatar)
+const removeAvatar = async (req, res) => {
+  try {
+    const user = req.user;
+    user.avatar = null;
+    await user.save();
+    return res.status(httpStatus.OK).json({
+      success: true,
+      message: "Profile picture removed.",
+      user: publicUser(user),
+    });
+  } catch (error) {
+    console.error("Remove avatar error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Could not remove profile picture. Please try again.",
+    });
+  }
+};
+
 // SET PASSWORD (Task 3.5: provider-created accounts with no password yet)
 const setPassword = async (req, res) => {
   const { password: rawPassword, confirmPassword: rawConfirm } = req.body || {};
@@ -966,4 +1445,4 @@ const addToHistory = async (req, res) => {
 
 
 
-export { login, register, refreshSession, getMe, resendVerification, verifyEmail, forgotPassword, checkResetToken, resetPassword, setPassword, changePassword, logout, logoutAll, getUserHistory, addToHistory }
+export { login, register, refreshSession, getMe, getSessions, revokeSession, revokeOtherSessions, updateProfile, updateMeetingPreferences, deleteAccount, requestEmailChange, updateAvatar, removeAvatar, resendVerification, verifyEmail, forgotPassword, checkResetToken, resetPassword, setPassword, changePassword, logout, logoutAll, getUserHistory, addToHistory }
