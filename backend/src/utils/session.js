@@ -49,6 +49,11 @@ export const publicUser = (user) => ({
     username: user.username,
     email: user.email || null,
     emailVerified: Boolean(user.emailVerified),
+    avatar: user.avatar || null,
+    hasPassword: Boolean(user.password),
+    providers: {
+        google: Boolean(user.googleId),
+    },
 });
 
 export const signAccessToken = (user, session) =>
