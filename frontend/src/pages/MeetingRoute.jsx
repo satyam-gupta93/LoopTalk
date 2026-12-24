@@ -1,0 +1,206 @@
+import React, { useContext, useEffect, useState } from "react";
+import { Link, Navigate, useLocation, useParams } from "react-router-dom";
+import { AuthContext } from "../contexts/AuthContext";
+import { extractMeetingCode } from "../utils/meetingCode";
+import { fetchMeetingPreview } from "../utils/meetingApi";
+import VideoMeet from "./VideoMeet";
+
+const StatusCard = ({ title, subtitle, action }) => (
+  <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+    <div className="max-w-md w-full rounded-2xl bg-white border border-slate-200 shadow-lg p-8 text-center space-y-4">
+      <h1 className="text-2xl font-bold text-slate-900">{title}</h1>
+      {subtitle && <p className="text-sm text-slate-600">{subtitle}</p>}
+      <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
+        {action}
+        <Link
+          to="/home"
+          className="inline-flex items-center justify-center px-6 py-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-sm font-semibold transition"
+        >
+          Back to Home
+        </Link>
+      </div>
+    </div>
+  </div>
+);
+
+const PreviewBanner = ({ preview }) => {
+  if (!preview) return null;
+  const hostInitial = (preview.host?.name || "H").trim().charAt(0).toUpperCase();
+
+  return (
+    <div className="bg-slate-900 text-white border-b border-slate-800 px-4 py-3">
+      <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          {preview.host?.avatar ? (
+            <img
+              src={preview.host.avatar}
+              alt={preview.host.name}
+              className="h-9 w-9 rounded-full object-cover border border-slate-700 shrink-0"
+            />
+          ) : (
+            <div className="h-9 w-9 rounded-full bg-emerald-600 flex items-center justify-center text-sm font-bold shrink-0">
+              {hostInitial}
+            </div>
+          )}
+          <div className="min-w-0">
+            <div className="text-sm font-semibold truncate">{preview.title}</div>
+            <div className="text-xs text-slate-400">
+              Hosted by {preview.host?.name || "Deleted user"} •{" "}
+              {preview.participantCount === 1
+                ? "1 person inside"
+                : `${preview.participantCount} people inside`}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {preview.hasPassword && (
+            <span className="px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-200 border border-amber-500/30">
+              Password required
+            </span>
+          )}
+          {preview.waitingRoom && (
+            <span className="px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-200 border border-sky-500/30">
+              Waiting room on
+            </span>
+          )}
+          <span className="px-2.5 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+            {preview.allowGuests ? "Guests allowed" : "Sign-in required"}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// Tasks 5.3, 5.4, 5.5 — Validates meeting code, runs pre-join preview checks, and supports host "Start again".
+export default function MeetingRoute() {
+  const { url } = useParams();
+  const location = useLocation();
+  const { userData, restartMeeting } = useContext(AuthContext);
+
+  const code = extractMeetingCode(url || "");
+  const needsNormalization = Boolean(code && (url !== code || location.search || location.hash));
+
+  const [loading, setLoading] = useState(Boolean(code && !needsNormalization));
+  const [preview, setPreview] = useState(location.state?.preview || null);
+  const [errorCode, setErrorCode] = useState("");
+  const [errorMessage, setErrorMessage] = useState("");
+  const [restarting, setRestarting] = useState(false);
+
+  const loadPreview = async (targetCode) => {
+    setLoading(true);
+    setErrorCode("");
+    setErrorMessage("");
+    const res = await fetchMeetingPreview(targetCode);
+    if (res.ok) {
+      setPreview(res.preview);
+    } else {
+      setPreview(res.preview);
+      setErrorCode(res.code || "");
+      setErrorMessage(res.message);
+    }
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    if (!code || needsNormalization) return;
+    let active = true;
+    setLoading(true);
+    setErrorCode("");
+    setErrorMessage("");
+
+    fetchMeetingPreview(code).then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setPreview(res.preview);
+      } else {
+        setPreview(res.preview);
+        setErrorCode(res.code || "");
+        setErrorMessage(res.message);
+      }
+      setLoading(false);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [code, needsNormalization]);
+
+  if (!code) {
+    return (
+      <StatusCard
+        title="Invalid meeting code."
+        subtitle="Check the code or link you entered and try again. Meeting codes look like abc-defg-hij."
+      />
+    );
+  }
+
+  if (needsNormalization) {
+    return <Navigate to={`/${code}`} replace state={location.state} />;
+  }
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="text-sm font-medium text-slate-600">Checking meeting...</div>
+      </div>
+    );
+  }
+
+  const isHost =
+    Boolean(userData?.id) &&
+    Boolean(preview?.hostId) &&
+    String(userData.id) === String(preview.hostId);
+  const isCoHost =
+    Boolean(userData?.id) &&
+    (preview?.coHostIds || []).map(String).includes(String(userData.id));
+  // Host and co-hosts bypass the meeting lock.
+  const lockBypassed = errorCode === "MEETING_LOCKED" && (isHost || isCoHost);
+
+  if (errorMessage && !lockBypassed) {
+
+    const handleRestart = async () => {
+      if (restarting) return;
+      setRestarting(true);
+      try {
+        await restartMeeting(code);
+        await loadPreview(code);
+      } catch (err) {
+        if (err?.sessionEnded) return;
+        setErrorMessage(
+          err?.response?.data?.message || "Could not restart this meeting. Please try again."
+        );
+      } finally {
+        setRestarting(false);
+      }
+    };
+
+    return (
+      <StatusCard
+        title={errorMessage}
+        action={
+          errorCode === "MEETING_ENDED" && isHost ? (
+            <button
+              type="button"
+              onClick={handleRestart}
+              disabled={restarting}
+              className="inline-flex items-center justify-center px-6 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold transition cursor-pointer"
+            >
+              {restarting ? "Starting..." : "Start again"}
+            </button>
+          ) : null
+        }
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <PreviewBanner preview={preview} />
+      <div className="flex-1">
+        <VideoMeet meetingCode={code} initialPreview={preview} />
+      </div>
+    </div>
+  );
+}
