@@ -16,7 +16,7 @@ const SESSION_ONLY_TTL_MS = 1 * DAY_MS;
 const ROTATION_GRACE_MS = 30 * 1000;
 
 let generatedSecret = null;
-const getAccessSecret = () => {
+export const getAccessSecret = () => {
     if (process.env.JWT_ACCESS_SECRET) return process.env.JWT_ACCESS_SECRET;
     if (!generatedSecret) {
         // Access tokens are short-lived and silently renewed, so a per-process

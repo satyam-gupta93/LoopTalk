@@ -31,8 +31,28 @@ const meetingSchema = new Schema(
       ref: "User",
       index: true,
     },
+    // The registered user who created the meeting; regains host on return (Task 7.7).
+    creatorId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    // Role the current host held before becoming host; they return to it when handing hosting on.
+    // Null when the current host is the creator (the creator steps down to co-host).
+    hostPreviousRole: {
+      type: String,
+      enum: ["cohost", "participant", null],
+      default: null,
+    },
+    // Set once the host manually transfers hosting; the creator then no longer retakes it on return (Task 7.7).
+    hostManuallyTransferred: { type: Boolean, default: false },
     // Assigned by the host in Feature 7; co-hosts can change settings but not end the meeting.
     coHostIds: [{ type: Schema.Types.ObjectId, ref: "User" }],
+    // Guests the host made co-host, keyed by guest pass id. Guests can never be host.
+    coHostGuestIds: [{ type: String }],
+    // Banned users & guests (Task 6.2 / Feature 9).
+    bannedUserIds: [{ type: Schema.Types.ObjectId, ref: "User" }],
+    bannedGuestIds: [{ type: String }],
     // Users who hid this meeting from their own history (Task 5.8).
     hiddenByUserIds: [{ type: Schema.Types.ObjectId, ref: "User" }],
     title: {
@@ -65,6 +85,16 @@ const meetingSchema = new Schema(
   },
   { timestamps: true }
 );
+
+// Single-host rule: the host never also appears in the co-host list.
+meetingSchema.pre("save", function enforceSingleHost(next) {
+  if (this.hostId && Array.isArray(this.coHostIds)) {
+    const hostId = String(this.hostId);
+    const filtered = this.coHostIds.filter((id) => String(id) !== hostId);
+    if (filtered.length !== this.coHostIds.length) this.coHostIds = filtered;
+  }
+  next();
+});
 
 const Meeting = mongoose.model("Meeting", meetingSchema);
 

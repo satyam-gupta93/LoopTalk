@@ -3,6 +3,7 @@ import { requireAuth } from "../middleware/auth.js";
 import {
   createMeeting,
   getMeetingPreview,
+  issueGuestPass,
   getMeetingHistory,
   getMeetingAttendance,
   hideMeetingFromHistory,
@@ -22,6 +23,9 @@ MeetingRouter.delete("/history/:code", requireAuth, hideMeetingFromHistory);
 
 // Task 5.4 — Meeting preview & pre-join checks (public so direct links work for guests too).
 MeetingRouter.get("/:code/preview", getMeetingPreview);
+
+// Task 6.1 — Guest pass for visitors without an account (only when the host allows guests).
+MeetingRouter.post("/:code/guest-pass", issueGuestPass);
 
 // Task 5.5 — Host lifecycle actions (end for everyone, start again).
 MeetingRouter.post("/:code/end", requireAuth, endMeeting);
