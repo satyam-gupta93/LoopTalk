@@ -7,6 +7,7 @@ import cors from "cors";
 import cookieParser from "cookie-parser";
 import connectTosocket from "./controllers/socketManger.js";
 import UserRouter from "./routes/userRoutes.js";
+import MeetingRouter from "./routes/meetingRoutes.js";
 
 // load env
 dotenv.config();
@@ -46,6 +47,7 @@ app.get("/home",(req,res)=>{
     return res.json({"hello":"world"})
 })
 app.use("/api/user",UserRouter)
+app.use("/api/meetings",MeetingRouter)
 
 const start = async() =>{
 

@@ -1,9 +1,12 @@
 
-import React, { useContext, useState, useEffect } from 'react';
+import React, { useContext, useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { AuthContext } from '../contexts/AuthContext';
 import withAuth from '../utils/withAuth';
 import UserMenu from '../components/UserMenu';
+import CreateMeetingModal from '../components/CreateMeetingModal';
+import { extractMeetingCode } from '../utils/meetingCode';
+import { fetchMeetingPreview } from '../utils/meetingApi';
 
 function Home() {
   const navigate = useNavigate();
@@ -11,8 +14,15 @@ function Home() {
   // One-time notice passed after sign-up (Task 1.1 verify-email message).
   const [notice, setNotice] = useState(location.state?.message || "");
   const [meetingCode, setMeetingCode] = useState("");
+  const [joinError, setJoinError] = useState("");
+  const [joiningMeeting, setJoiningMeeting] = useState(false);
   const [currentTime, setCurrentTime] = useState(new Date());
-  const { addToUserHistory } = useContext(AuthContext);
+  const [newMeetingMenuOpen, setNewMeetingMenuOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [creatingMeeting, setCreatingMeeting] = useState(false);
+  const [createError, setCreateError] = useState("");
+  const newMeetingMenuRef = useRef(null);
+  const { addToUserHistory, createInstantMeeting } = useContext(AuthContext);
 
   // Update time every second
   useEffect(() => {
@@ -22,22 +32,81 @@ function Home() {
     return () => clearInterval(timer);
   }, []);
 
+  // Close the "New meeting" menu when clicking outside or pressing Escape.
+  useEffect(() => {
+    if (!newMeetingMenuOpen) return;
+    const handleClickOutside = (event) => {
+      if (newMeetingMenuRef.current && !newMeetingMenuRef.current.contains(event.target)) {
+        setNewMeetingMenuOpen(false);
+      }
+    };
+    const handleEscape = (event) => {
+      if (event.key === "Escape") {
+        setNewMeetingMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [newMeetingMenuOpen]);
+
   const handleJoinVideoCall = async () => {
-    if (meetingCode.trim()) {
+    if (!meetingCode.trim() || joiningMeeting) return;
+    const code = extractMeetingCode(meetingCode);
+    if (!code) {
+      setJoinError("Invalid meeting code.");
+      return;
+    }
+    setJoinError("");
+    setJoiningMeeting(true);
+    try {
+      const res = await fetchMeetingPreview(code);
+      if (!res.ok) {
+        setJoinError(res.message);
+        return;
+      }
       try {
-        await addToUserHistory(meetingCode);
+        await addToUserHistory(code);
       } catch (err) {
         // An ended session has already been sent to Sign In.
         if (err?.sessionEnded) return;
         throw err;
       }
-      navigate(`/${meetingCode}`);
+      navigate(`/${code}`, { state: { preview: res.preview } });
+    } finally {
+      setJoiningMeeting(false);
     }
   };
 
-  const handleCreateMeeting = () => {
-    const newCode = Math.random().toString(36).substring(2, 10);
-    navigate(`/${newCode}`);
+  const handleStartInstantMeeting = async () => {
+    if (creatingMeeting) return;
+    setCreateError("");
+    setCreatingMeeting(true);
+    try {
+      const data = await createInstantMeeting();
+      const meeting = data?.meeting;
+      if (!meeting?.code) {
+        setCreateError("Could not start a meeting right now. Please try again.");
+        return;
+      }
+      setNewMeetingMenuOpen(false);
+      navigate(`/${meeting.code}`, {
+        state: { meeting, isHost: true },
+      });
+    } catch (err) {
+      if (err?.sessionEnded) return;
+      const message =
+        err?.response?.data?.message ||
+        (!err?.response
+          ? "You appear to be offline. Please try again."
+          : "Something went wrong. Please try again shortly.");
+      setCreateError(message);
+    } finally {
+      setCreatingMeeting(false);
+    }
   };
 
   const handleKeyPress = (e) => {
@@ -119,37 +188,113 @@ function Home() {
 
               {/* Meeting Actions */}
               <div className="space-y-4">
-                {/* Create New Meeting Button */}
-                <button
-                  onClick={handleCreateMeeting}
-                  className="w-full sm:w-auto px-8 py-4 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-lg transition shadow-lg hover:shadow-xl inline-flex items-center justify-center gap-2"
-                >
-                  <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                    <path d="M6 3.5C6 2.67157 6.67157 2 7.5 2H10V6.5C10 7.05228 10.4477 7.5 11 7.5H15.5V14.5C15.5 15.3284 14.8284 16 14 16H7.5C6.67157 16 6 15.3284 6 14.5V3.5Z" stroke="currentColor" strokeWidth="1.5"/>
-                    <path d="M15.5 7.5L10 2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
-                  </svg>
-                  New meeting
-                </button>
-
-                {/* Join Meeting Input */}
-                <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center">
-                  <div className="relative flex-1">
-                    <input
-                      type="text"
-                      value={meetingCode}
-                      onChange={(e) => setMeetingCode(e.target.value)}
-                      onKeyPress={handleKeyPress}
-                      placeholder="Enter a code or nickname"
-                      className="w-full px-4 py-4 rounded-lg border border-slate-300 text-slate-900 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-transparent transition text-base"
-                    />
-                  </div>
+                {/* Create New Meeting Menu (Task 5.1) */}
+                <div className="relative inline-block w-full sm:w-auto" ref={newMeetingMenuRef}>
                   <button
-                    onClick={handleJoinVideoCall}
-                    disabled={!meetingCode.trim()}
-                    className="px-8 py-4 rounded-lg text-emerald-600 hover:bg-emerald-50 disabled:text-slate-400 disabled:hover:bg-transparent disabled:cursor-not-allowed font-semibold text-lg transition"
+                    type="button"
+                    onClick={() => {
+                      setCreateError("");
+                      setNewMeetingMenuOpen((open) => !open);
+                    }}
+                    disabled={creatingMeeting}
+                    aria-haspopup="menu"
+                    aria-expanded={newMeetingMenuOpen}
+                    className="w-full sm:w-auto px-8 py-4 rounded-full bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-semibold text-lg transition shadow-lg hover:shadow-xl inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    Join
+                    <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                      <path d="M6 3.5C6 2.67157 6.67157 2 7.5 2H10V6.5C10 7.05228 10.4477 7.5 11 7.5H15.5V14.5C15.5 15.3284 14.8284 16 14 16H7.5C6.67157 16 6 15.3284 6 14.5V3.5Z" stroke="currentColor" strokeWidth="1.5"/>
+                      <path d="M15.5 7.5L10 2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+                    </svg>
+                    {creatingMeeting ? "Starting meeting..." : "New meeting"}
                   </button>
+
+                  {newMeetingMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute left-0 mt-2 w-72 rounded-xl border border-slate-200 bg-white shadow-xl py-2 z-30"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={handleStartInstantMeeting}
+                        disabled={creatingMeeting}
+                        className="w-full px-4 py-3 text-left text-slate-800 hover:bg-emerald-50 hover:text-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed flex items-center gap-3 transition cursor-pointer"
+                      >
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" className="shrink-0 text-emerald-600">
+                          <path d="M12 5v14M5 12h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                        </svg>
+                        <div>
+                          <div className="font-semibold text-sm">
+                            {creatingMeeting ? "Starting..." : "Start an instant meeting"}
+                          </div>
+                          <div className="text-xs text-slate-500">
+                            Starts right away with default settings
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setNewMeetingMenuOpen(false);
+                          setCreateError("");
+                          setSettingsModalOpen(true);
+                        }}
+                        disabled={creatingMeeting}
+                        className="w-full px-4 py-3 text-left text-slate-800 hover:bg-emerald-50 hover:text-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed flex items-center gap-3 transition cursor-pointer"
+                      >
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" className="shrink-0 text-emerald-600">
+                          <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z" stroke="currentColor" strokeWidth="1.8" />
+                          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .69.4 1.31 1.02 1.58.15.07.32.1.49.1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                        <div>
+                          <div className="font-semibold text-sm">Create with settings</div>
+                          <div className="text-xs text-slate-500">
+                            Choose title, password, and entry rules
+                          </div>
+                        </div>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {createError && (
+                  <p role="alert" className="text-sm text-red-600 font-medium">
+                    {createError}
+                  </p>
+                )}
+
+                {/* Join Meeting Input (Task 5.3) */}
+                <div>
+                  <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center">
+                    <div className="relative flex-1">
+                      <input
+                        type="text"
+                        value={meetingCode}
+                        onChange={(e) => {
+                          setMeetingCode(e.target.value);
+                          if (joinError) setJoinError("");
+                        }}
+                        onKeyDown={handleKeyPress}
+                        placeholder="Enter a code or link"
+                        aria-invalid={Boolean(joinError)}
+                        className="w-full px-4 py-4 rounded-lg border border-slate-300 text-slate-900 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-transparent transition text-base"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleJoinVideoCall}
+                      disabled={!meetingCode.trim() || joiningMeeting}
+                      className="px-8 py-4 rounded-lg text-emerald-600 hover:bg-emerald-50 disabled:text-slate-400 disabled:hover:bg-transparent disabled:cursor-not-allowed font-semibold text-lg transition cursor-pointer"
+                    >
+                      {joiningMeeting ? "Checking..." : "Join"}
+                    </button>
+                  </div>
+                  {joinError && (
+                    <p role="alert" className="mt-2 text-sm text-red-600 font-medium">
+                      {joinError}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -248,6 +393,17 @@ function Home() {
           </div>
         </div>
       </main>
+
+      <CreateMeetingModal
+        isOpen={settingsModalOpen}
+        onClose={() => setSettingsModalOpen(false)}
+        onStartMeeting={(meeting) => {
+          setSettingsModalOpen(false);
+          navigate(`/${meeting.code}`, {
+            state: { meeting, isHost: true },
+          });
+        }}
+      />
     </div>
   );
 }

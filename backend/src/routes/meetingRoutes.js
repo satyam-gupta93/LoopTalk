@@ -1,0 +1,36 @@
+import { Router } from "express";
+import { requireAuth } from "../middleware/auth.js";
+import {
+  createMeeting,
+  getMeetingPreview,
+  getMeetingHistory,
+  getMeetingAttendance,
+  hideMeetingFromHistory,
+  endMeeting,
+  restartMeeting,
+  updateMeetingSettings,
+} from "../controllers/meetingController.js";
+
+const MeetingRouter = Router();
+
+// Task 5.1 & 5.2 — Instant meeting creation & create with settings (requires sign-in).
+MeetingRouter.post("/", requireAuth, createMeeting);
+
+// Task 5.8 — User's meeting history & per-user hide action (must be before /:code routes).
+MeetingRouter.get("/history", requireAuth, getMeetingHistory);
+MeetingRouter.delete("/history/:code", requireAuth, hideMeetingFromHistory);
+
+// Task 5.4 — Meeting preview & pre-join checks (public so direct links work for guests too).
+MeetingRouter.get("/:code/preview", getMeetingPreview);
+
+// Task 5.5 — Host lifecycle actions (end for everyone, start again).
+MeetingRouter.post("/:code/end", requireAuth, endMeeting);
+MeetingRouter.post("/:code/restart", requireAuth, restartMeeting);
+
+// Task 5.6 — Host & co-hosts update settings before or during the meeting.
+MeetingRouter.patch("/:code/settings", requireAuth, updateMeetingSettings);
+
+// Task 5.9 — Host-only attendance report.
+MeetingRouter.get("/:code/attendance", requireAuth, getMeetingAttendance);
+
+export default MeetingRouter;

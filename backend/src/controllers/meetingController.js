@@ -1,0 +1,672 @@
+import bcrypt from "bcrypt";
+import httpStatus from "http-status";
+import { Meeting } from "../models/meetingModel.js";
+import { Attendance } from "../models/attendanceModel.js";
+import { generateMeetingCode, MEETING_CODE_REGEX } from "../utils/meetingCode.js";
+import { closeAllOpenVisitsForMeeting } from "../utils/attendance.js";
+import {
+  getActiveParticipantCount,
+  cancelEmptyRoomTimer,
+  broadcastMeetingEnded,
+  broadcastMeetingSettings,
+} from "./socketManger.js";
+
+const SETTING_KEYS = [
+  "waitingRoom",
+  "allowGuests",
+  "muteOnEntry",
+  "cameraOffOnEntry",
+  "allowChat",
+  "allowScreenShare",
+  "allowSelfUnmute",
+  "allowSelfRename",
+  "isLocked",
+];
+
+const SETTING_LABELS = {
+  waitingRoom: "the waiting room",
+  allowGuests: "guests",
+  muteOnEntry: "mute on entry",
+  cameraOffOnEntry: "camera off on entry",
+  allowChat: "chat",
+  allowScreenShare: "screen sharing",
+  allowSelfUnmute: "participants unmuting themselves",
+  allowSelfRename: "participants renaming themselves",
+};
+
+const publicSettings = (settings = {}) =>
+  Object.fromEntries(
+    SETTING_KEYS.map((key) => [
+      key,
+      settings[key] === undefined
+        ? ["allowGuests", "allowChat", "allowScreenShare", "allowSelfUnmute", "allowSelfRename"].includes(key)
+        : Boolean(settings[key]),
+    ])
+  );
+
+const idOf = (value) => (value?._id ? value._id.toString() : value?.toString() || null);
+
+const getMeetingRole = (meeting, userId) => {
+  if (!userId) return "participant";
+  const id = String(userId);
+  if (idOf(meeting.hostId) === id) return "host";
+  if ((meeting.coHostIds || []).some((coHostId) => idOf(coHostId) === id)) return "cohost";
+  return "participant";
+};
+
+const MAX_CODE_ATTEMPTS = 5;
+const MAX_TITLE_LENGTH = 100;
+const MIN_PASSWORD_LENGTH = 4;
+const MAX_PASSWORD_LENGTH = 32;
+const BCRYPT_ROUNDS = 10;
+
+const getClientBaseUrl = () => {
+  const firstOrigin = (process.env.CLIENT_ORIGIN || "http://localhost:5173")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean)[0];
+  return (firstOrigin || "http://localhost:5173").replace(/\/+$/, "");
+};
+
+const serializeMeeting = (meeting, hasPassword) => ({
+  id: meeting._id.toString(),
+  code: meeting.code,
+  title: meeting.title,
+  status: meeting.status,
+  hostId: idOf(meeting.hostId),
+  coHostIds: (meeting.coHostIds || []).map(idOf),
+  hasPassword: Boolean(hasPassword),
+  settings: publicSettings(meeting.settings),
+  shareUrl: `${getClientBaseUrl()}/${meeting.code}`,
+  createdAt: meeting.createdAt,
+});
+
+// Tasks 5.1 & 5.2 — Instant meeting creation and create meeting with settings.
+// Always issues a unique server-generated code and makes the signed-in creator the host.
+export const createMeeting = async (req, res) => {
+  try {
+    const user = req.user;
+    const body = req.body || {};
+    const errors = {};
+
+    const defaultTitle = `${user.name || user.username}'s meeting`.slice(0, MAX_TITLE_LENGTH);
+    let title = defaultTitle;
+    if (body.title !== undefined && body.title !== null) {
+      if (typeof body.title !== "string") {
+        errors.title = "Title must be text.";
+      } else {
+        const trimmedTitle = body.title.trim();
+        if (trimmedTitle.length > MAX_TITLE_LENGTH) {
+          errors.title = `Title must be at most ${MAX_TITLE_LENGTH} characters.`;
+        } else if (trimmedTitle.length > 0) {
+          title = trimmedTitle;
+        }
+      }
+    }
+
+    let passwordHash = null;
+    if (body.password !== undefined && body.password !== null && body.password !== "") {
+      if (typeof body.password !== "string") {
+        errors.password = "Password must be text.";
+      } else {
+        const trimmedPassword = body.password.trim();
+        if (trimmedPassword.length > 0) {
+          if (
+            trimmedPassword.length < MIN_PASSWORD_LENGTH ||
+            trimmedPassword.length > MAX_PASSWORD_LENGTH
+          ) {
+            errors.password = `Password must be ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} characters.`;
+          } else {
+            passwordHash = await bcrypt.hash(trimmedPassword, BCRYPT_ROUNDS);
+          }
+        }
+      }
+    }
+
+    if (Object.keys(errors).length > 0) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Please fix the errors below.",
+        errors,
+      });
+    }
+
+    const rawSettings = body.settings && typeof body.settings === "object" ? body.settings : {};
+    const settings = {
+      waitingRoom: Boolean(rawSettings.waitingRoom),
+      allowGuests: rawSettings.allowGuests === undefined ? true : Boolean(rawSettings.allowGuests),
+      muteOnEntry: Boolean(rawSettings.muteOnEntry),
+      cameraOffOnEntry: Boolean(rawSettings.cameraOffOnEntry),
+    };
+
+    let created = null;
+    for (let attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt += 1) {
+      const code = generateMeetingCode();
+      try {
+        created = await Meeting.create({
+          code,
+          hostId: user._id,
+          title,
+          status: "created",
+          settings,
+          passwordHash,
+          // Keep legacy fields populated so existing history queries still see it.
+          user_id: user.username,
+          meetingCode: code,
+        });
+        break;
+      } catch (err) {
+        // Retry only on duplicate code collision.
+        if (err?.code === 11000 && err?.keyPattern?.code) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!created) {
+      return res.status(httpStatus.SERVICE_UNAVAILABLE).json({
+        success: false,
+        message: "Could not create a meeting right now. Please try again.",
+      });
+    }
+
+    return res.status(httpStatus.CREATED).json({
+      success: true,
+      meeting: serializeMeeting(created, Boolean(passwordHash)),
+    });
+  } catch (error) {
+    console.error("Create meeting error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// Task 5.4 — Meeting preview & pre-join checks.
+// Returns public metadata (never reveals password) and blocks invalid, ended, or locked meetings.
+export const getMeetingPreview = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        code: "INVALID_CODE",
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode })
+      .select("+passwordHash")
+      .populate("hostId", "name username avatar");
+
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        code: "NOT_FOUND",
+        message: "Meeting not found",
+      });
+    }
+
+    const preview = {
+      code: meeting.code,
+      title: meeting.title || "LoopTalk meeting",
+      status: meeting.status,
+      hostId: idOf(meeting.hostId),
+      coHostIds: (meeting.coHostIds || []).map(idOf),
+      settings: publicSettings(meeting.settings),
+      host: {
+        name: meeting.hostId?.name || meeting.hostId?.username || "Deleted user",
+        avatar: meeting.hostId?.avatar || null,
+      },
+      participantCount: getActiveParticipantCount(meeting.code),
+      hasPassword: Boolean(meeting.passwordHash),
+      waitingRoom: Boolean(meeting.settings?.waitingRoom),
+      allowGuests: meeting.settings?.allowGuests !== false,
+      isLocked: Boolean(meeting.settings?.isLocked),
+    };
+
+    if (meeting.status === "ended") {
+      return res.status(httpStatus.GONE).json({
+        success: false,
+        code: "MEETING_ENDED",
+        message: "This meeting has ended",
+        preview,
+      });
+    }
+
+    if (meeting.settings?.isLocked) {
+      return res.status(httpStatus.LOCKED).json({
+        success: false,
+        code: "MEETING_LOCKED",
+        message: "This meeting is locked",
+        preview,
+      });
+    }
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      preview,
+    });
+  } catch (error) {
+    console.error("Meeting preview error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// Task 5.5 — Host ends a meeting for everyone.
+export const endMeeting = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode }).select("+passwordHash");
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        message: "Meeting not found",
+      });
+    }
+
+    if (!meeting.hostId || !meeting.hostId.equals(req.user._id)) {
+      return res.status(httpStatus.FORBIDDEN).json({
+        success: false,
+        message: "Only the host can end this meeting for everyone.",
+      });
+    }
+
+    cancelEmptyRoomTimer(meeting.code);
+    meeting.status = "ended";
+    meeting.endedAt = new Date();
+    meeting.emptySince = null;
+    await meeting.save();
+
+    await closeAllOpenVisitsForMeeting(meeting._id, "meeting ended");
+    broadcastMeetingEnded(meeting.code);
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      meeting: serializeMeeting(meeting, Boolean(meeting.passwordHash)),
+    });
+  } catch (error) {
+    console.error("End meeting error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// Task 5.5 — Host restarts an ended meeting using the same code.
+export const restartMeeting = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode }).select("+passwordHash");
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        message: "Meeting not found",
+      });
+    }
+
+    if (!meeting.hostId || !meeting.hostId.equals(req.user._id)) {
+      return res.status(httpStatus.FORBIDDEN).json({
+        success: false,
+        message: "Only the host can start this meeting again.",
+      });
+    }
+
+    cancelEmptyRoomTimer(meeting.code);
+    meeting.status = "created";
+    meeting.endedAt = null;
+    meeting.emptySince = null;
+    await meeting.save();
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      meeting: serializeMeeting(meeting, Boolean(meeting.passwordHash)),
+    });
+  } catch (error) {
+    console.error("Restart meeting error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// Task 5.6 — Host and co-hosts change meeting settings; changes are pushed live to everyone inside.
+export const updateMeetingSettings = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode }).select("+passwordHash");
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        message: "Meeting not found",
+      });
+    }
+
+    const role = getMeetingRole(meeting, req.user._id);
+    if (role === "participant") {
+      return res.status(httpStatus.FORBIDDEN).json({
+        success: false,
+        message: "Only the host and co-hosts can change meeting settings.",
+      });
+    }
+
+    if (meeting.status === "ended") {
+      return res.status(httpStatus.GONE).json({
+        success: false,
+        message: "This meeting has ended",
+      });
+    }
+
+    const body = req.body || {};
+    const incoming = body.settings && typeof body.settings === "object" ? body.settings : {};
+    const errors = {};
+
+    for (const [key, value] of Object.entries(incoming)) {
+      if (!SETTING_KEYS.includes(key)) {
+        errors[key] = "Unknown setting.";
+      } else if (typeof value !== "boolean") {
+        errors[key] = "Must be on or off.";
+      }
+    }
+
+    let passwordAction = null;
+    let newPasswordHash = null;
+    if (Object.prototype.hasOwnProperty.call(body, "password")) {
+      if (body.password === null || body.password === "") {
+        if (meeting.passwordHash) passwordAction = "removed";
+      } else if (typeof body.password !== "string") {
+        errors.password = "Password must be text.";
+      } else {
+        const trimmed = body.password.trim();
+        if (trimmed.length < MIN_PASSWORD_LENGTH || trimmed.length > MAX_PASSWORD_LENGTH) {
+          errors.password = `Password must be ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} characters.`;
+        } else {
+          passwordAction = meeting.passwordHash ? "changed" : "added";
+          newPasswordHash = await bcrypt.hash(trimmed, BCRYPT_ROUNDS);
+        }
+      }
+    }
+
+    if (Object.keys(errors).length > 0) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Please fix the errors below.",
+        errors,
+      });
+    }
+
+    const actor = role === "host" ? "Host" : "Co-host";
+    const notices = [];
+    const current = publicSettings(meeting.settings);
+
+    for (const [key, value] of Object.entries(incoming)) {
+      if (current[key] === value) continue;
+      meeting.set(`settings.${key}`, value);
+      if (key === "isLocked") {
+        notices.push(`${actor} ${value ? "locked" : "unlocked"} the meeting.`);
+      } else {
+        notices.push(`${actor} ${value ? "enabled" : "disabled"} ${SETTING_LABELS[key]}.`);
+      }
+    }
+
+    if (passwordAction === "removed") {
+      meeting.passwordHash = null;
+      notices.push(`${actor} removed the meeting password.`);
+    } else if (passwordAction) {
+      meeting.passwordHash = newPasswordHash;
+      notices.push(`${actor} ${passwordAction} a meeting password.`);
+    }
+
+    if (notices.length > 0) {
+      await meeting.save();
+    }
+
+    const hasPassword = Boolean(meeting.passwordHash);
+    const settings = publicSettings(meeting.settings);
+
+    if (notices.length > 0) {
+      broadcastMeetingSettings(meeting.code, { settings, hasPassword, notices });
+    }
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      notices,
+      meeting: serializeMeeting(meeting, hasPassword),
+    });
+  } catch (error) {
+    console.error("Update meeting settings error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+const ROLE_LABELS = {
+  host: "Host",
+  cohost: "Co-host",
+  participant: "Participant",
+};
+
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Tasks 5.8 & 5.9 — User's hosted & joined meetings, newest first, with filter, search, and pagination.
+export const getMeetingHistory = async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const filter = req.query.filter === "hosted" ? "hosted" : "all";
+    const search = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
+
+    const userAttendances = await Attendance.find({
+      userId,
+      hiddenByUser: { $ne: true },
+    }).select("meetingId totalDurationSec");
+
+    const durationByMeetingId = new Map();
+    const attendedMeetingIds = [];
+    for (const att of userAttendances) {
+      const mId = String(att.meetingId);
+      durationByMeetingId.set(mId, Number(att.totalDurationSec) || 0);
+      attendedMeetingIds.push(att.meetingId);
+    }
+
+    const query = {
+      code: { $exists: true, $ne: null },
+      hiddenByUserIds: { $ne: userId },
+    };
+
+    if (filter === "hosted") {
+      query.hostId = userId;
+    } else {
+      query.$or = [{ hostId: userId }, { _id: { $in: attendedMeetingIds } }];
+    }
+
+    if (search) {
+      const regex = new RegExp(escapeRegex(search), "i");
+      query.$and = [{ $or: [{ title: regex }, { code: regex }] }];
+    }
+
+    const total = await Meeting.countDocuments(query);
+    const meetings = await Meeting.find(query)
+      .populate("hostId", "name username")
+      .sort({ startedAt: -1, createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit);
+
+    const meetingIds = meetings.map((m) => m._id);
+    const participantCounts = new Map();
+    if (meetingIds.length > 0) {
+      const counts = await Attendance.aggregate([
+        { $match: { meetingId: { $in: meetingIds } } },
+        { $group: { _id: "$meetingId", count: { $sum: 1 } } },
+      ]);
+      for (const row of counts) {
+        participantCounts.set(String(row._id), row.count);
+      }
+    }
+
+    const baseUrl = getClientBaseUrl();
+    const items = meetings.map((meeting) => {
+      const mId = meeting._id.toString();
+      const roleKey = getMeetingRole(meeting, userId);
+      return {
+        id: mId,
+        code: meeting.code,
+        title: meeting.title || "LoopTalk meeting",
+        status: meeting.status,
+        hostName: meeting.hostId?.name || meeting.hostId?.username || "Deleted user",
+        date: meeting.startedAt || meeting.createdAt,
+        durationSec: durationByMeetingId.get(mId) || 0,
+        role: ROLE_LABELS[roleKey] || "Participant",
+        participantCount: participantCounts.get(mId) || 0,
+        canRejoin: meeting.status !== "ended",
+        shareUrl: `${baseUrl}/${meeting.code}`,
+      };
+    });
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      meetings: items,
+      page,
+      limit,
+      total,
+      hasMore: page * limit < total,
+    });
+  } catch (error) {
+    console.error("Get meeting history error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// Task 5.9 — Host-only attendance report for a meeting.
+export const getMeetingAttendance = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode }).select("_id code title hostId");
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        message: "Meeting not found",
+      });
+    }
+
+    if (!meeting.hostId || !meeting.hostId.equals(req.user._id)) {
+      return res.status(httpStatus.FORBIDDEN).json({
+        success: false,
+        message: "Only the host can view attendance.",
+      });
+    }
+
+    const records = await Attendance.find({ meetingId: meeting._id }).sort({ createdAt: 1 });
+    const attendees = records.map((rec) => ({
+      id: rec._id.toString(),
+      displayName: rec.displayName,
+      role: ROLE_LABELS[rec.role] || (rec.role === "guest" ? "Guest" : "Participant"),
+      totalDurationSec: Number(rec.totalDurationSec) || 0,
+      visits: (rec.visits || []).map((v) => ({
+        joinedAt: v.joinedAt,
+        leftAt: v.leftAt,
+        durationSec: Number(v.durationSec) || 0,
+        leaveReason: v.leaveReason || null,
+      })),
+    }));
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      meeting: {
+        code: meeting.code,
+        title: meeting.title || "LoopTalk meeting",
+      },
+      attendees,
+    });
+  } catch (error) {
+    console.error("Get meeting attendance error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// Task 5.8 — Hide a meeting from the current user's history without affecting anyone else.
+export const hideMeetingFromHistory = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode }).select("_id code");
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        message: "Meeting not found",
+      });
+    }
+
+    await Promise.all([
+      Meeting.updateOne(
+        { _id: meeting._id },
+        { $addToSet: { hiddenByUserIds: req.user._id } }
+      ),
+      Attendance.updateMany(
+        { meetingId: meeting._id, userId: req.user._id },
+        { $set: { hiddenByUser: true } }
+      ),
+    ]);
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      code: meeting.code,
+    });
+  } catch (error) {
+    console.error("Hide meeting history error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};

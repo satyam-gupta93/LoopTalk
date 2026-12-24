@@ -1,188 +1,445 @@
-import React, { useContext, useEffect, useState } from 'react';
-import { AuthContext } from '../contexts/AuthContext';
-import { useNavigate } from 'react-router-dom';
-import { Video, Home, Calendar, Clock, ArrowRight, Inbox } from 'lucide-react';
-import withAuth from '../utils/withAuth';
-import UserMenu from '../components/UserMenu';
+import React, { useContext, useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  ArrowRight,
+  Calendar,
+  Check,
+  ClipboardList,
+  Clock,
+  Copy,
+  Home,
+  Inbox,
+  Search,
+  Trash2,
+  Users,
+  Video,
+} from "lucide-react";
+import { AuthContext } from "../contexts/AuthContext";
+import withAuth from "../utils/withAuth";
+import UserMenu from "../components/UserMenu";
+import AttendanceModal from "../components/AttendanceModal";
+
+const PAGE_SIZE = 10;
+
+const formatDuration = (totalSeconds) => {
+  const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  if (sec === 0) return "0m";
+  const hours = Math.floor(sec / 3600);
+  const minutes = Math.floor((sec % 3600) / 60);
+  const seconds = sec % 60;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  if (minutes > 0) return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  return `${seconds}s`;
+};
+
+const formatDateTime = (dateString) => {
+  if (!dateString) return "";
+  const date = new Date(dateString);
+  return date.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+};
+
+const copyText = async (text) => {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  document.execCommand("copy");
+  document.body.removeChild(textarea);
+};
+
+const STATUS_STYLES = {
+  created: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+  live: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  ended: "bg-slate-800 text-slate-400 border-slate-700",
+};
+
+const ROLE_STYLES = {
+  Host: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  "Co-host": "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  Participant: "bg-slate-800 text-slate-300 border-slate-700",
+};
 
 function History() {
-    const { getHistoryOfUser } = useContext(AuthContext);
-    const [meetings, setMeetings] = useState([]);
-    const [loading, setLoading] = useState(true);
-    const navigate = useNavigate();
+  const { getMeetingHistory, hideMeetingFromHistory } = useContext(AuthContext);
+  const [meetings, setMeetings] = useState([]);
+  const [filter, setFilter] = useState("all"); // "all" | "hosted"
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState("");
+  const [copiedCode, setCopiedCode] = useState(null);
+  const [removingCode, setRemovingCode] = useState(null);
+  const [attendanceCode, setAttendanceCode] = useState(null);
+  const navigate = useNavigate();
 
-    useEffect(() => {
-        const fetchHistory = async () => {
-            try {
-                const history = await getHistoryOfUser();
-                setMeetings(history);
-            } catch (error) {
-                // An ended session has already been sent to Sign In.
-                if (error?.sessionEnded) return;
-                console.error('Failed to fetch history:', error);
-                // IMPLEMENT SNACKBAR
-            } finally {
-                setLoading(false);
-            }
-        };
-        fetchHistory();
-    }, []);
+  // Fetch page 1 immediately whenever filter or search changes.
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError("");
+    setPage(1);
 
-    const formatDate = (dateString) => {
-        const date = new Date(dateString);
-        const day = date.getDate().toString().padStart(2, '0');
-        const month = (date.getMonth() + 1).toString().padStart(2, '0');
-        const year = date.getFullYear();
-        return `${day}/${month}/${year}`;
+    getMeetingHistory({ filter, q: search.trim(), page: 1, limit: PAGE_SIZE })
+      .then((data) => {
+        if (!active) return;
+        setMeetings(data?.meetings || []);
+        setHasMore(Boolean(data?.hasMore));
+      })
+      .catch((err) => {
+        if (err?.sessionEnded) return;
+        if (active) {
+          setError(
+            err?.response?.data?.message ||
+              "Could not load meeting history. Please try again."
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filter, search]);
 
-    const formatTime = (dateString) => {
-        const date = new Date(dateString);
-        return date.toLocaleTimeString('en-US', { 
-            hour: '2-digit', 
-            minute: '2-digit',
-            hour12: true 
-        });
-    };
+  const handleLoadMore = async () => {
+    if (loadingMore || !hasMore) return;
+    const nextPage = page + 1;
+    setLoadingMore(true);
+    setError("");
+    try {
+      const data = await getMeetingHistory({
+        filter,
+        q: search.trim(),
+        page: nextPage,
+        limit: PAGE_SIZE,
+      });
+      setMeetings((prev) => [...prev, ...(data?.meetings || [])]);
+      setPage(nextPage);
+      setHasMore(Boolean(data?.hasMore));
+    } catch (err) {
+      if (err?.sessionEnded) return;
+      setError(
+        err?.response?.data?.message || "Could not load more meetings. Please try again."
+      );
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
-    const handleRejoinMeeting = (meetingCode) => {
-        navigate(`/${meetingCode}`);
-    };
+  const handleCopyLink = async (meeting) => {
+    try {
+      await copyText(meeting.shareUrl);
+      setCopiedCode(meeting.code);
+      setTimeout(() => {
+        setCopiedCode((prev) => (prev === meeting.code ? null : prev));
+      }, 2000);
+    } catch {
+      // Clipboard blocked; ignore silently.
+    }
+  };
 
-    return (
-        <div className="min-h-screen bg-slate-950 text-white">
-            {/* Navigation */}
-            <nav className="fixed w-full top-0 z-50 bg-slate-950/90 backdrop-blur-sm border-b border-slate-800">
-                <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-                    <div className="flex justify-between items-center h-16">
-                    {/* Logo */}
-                    <div 
-                    className="flex items-center gap-3 cursor-pointer"
-                    onClick={() => navigate("/")}
-                    >
-                    <img 
-                        src="/logo_2.svg" 
-                        alt="Loop Talk Logo" 
-                        className="h-10 w-auto object-contain"
-                    />
-                    <h2 className="text-2xl font-bold text-white">Loop Talk</h2>
-                    </div>
+  const handleRemove = async (code) => {
+    if (removingCode) return;
+    setRemovingCode(code);
+    try {
+      await hideMeetingFromHistory(code);
+      setMeetings((prev) => prev.filter((item) => item.code !== code));
+    } catch (err) {
+      if (err?.sessionEnded) return;
+      setError(
+        err?.response?.data?.message || "Could not remove this meeting from your history."
+      );
+    } finally {
+      setRemovingCode(null);
+    }
+  };
 
-                        <div className="flex items-center gap-3">
-                            <button
-                                onClick={() => navigate("/home")}
-                                className="flex items-center gap-2 px-4 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-900 transition"
-                            >
-                                <Home className="w-4 h-4" />
-                                <span className="hidden sm:inline cursor-pointer">Back to Home</span>
-                            </button>
-                            <UserMenu tone="dark" />
-                        </div>
-                    </div>
-                </div>
-            </nav>
+  const isFiltered = filter !== "all" || search.trim().length > 0;
 
-            {/* Main Content */}
-            <main className="pt-24 pb-16 px-4">
-                <div className="max-w-5xl mx-auto">
-                    {/* Header */}
-                    <div className="mb-8">
-                        <h1 className="text-4xl font-bold mb-2 text-white">Meeting History</h1>
-                        <p className="text-slate-400">View and rejoin your past meetings</p>
-                    </div>
+  return (
+    <div className="min-h-screen bg-slate-950 text-white">
+      {/* Navigation */}
+      <nav className="fixed w-full top-0 z-50 bg-slate-950/90 backdrop-blur-sm border-b border-slate-800">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex justify-between items-center h-16">
+            <div
+              className="flex items-center gap-3 cursor-pointer"
+              onClick={() => navigate("/")}
+            >
+              <img
+                src="/logo_2.svg"
+                alt="Loop Talk Logo"
+                className="h-10 w-auto object-contain"
+              />
+              <h2 className="text-2xl font-bold text-white">Loop Talk</h2>
+            </div>
 
-                    {/* Loading State */}
-                    {loading && (
-                        <div className="flex items-center justify-center py-20">
-                            <div className="w-8 h-8 border-4 border-emerald-600 border-t-transparent rounded-full animate-spin"></div>
-                        </div>
-                    )}
-
-                    {/* Empty State */}
-                    {!loading && meetings.length === 0 && (
-                        <div className="text-center py-20">
-                            <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-slate-900 border border-slate-800 mb-4">
-                                <Inbox className="w-8 h-8 text-slate-600" />
-                            </div>
-                            <h3 className="text-xl font-semibold text-white mb-2">No Meeting History</h3>
-                            <p className="text-slate-400 mb-6">Your meeting history will appear here once you join or create meetings.</p>
-                            <button
-                                onClick={() => navigate("/home")}
-                                className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium transition"
-                            >
-                                Start a Meeting <ArrowRight className="w-4 h-4" />
-                            </button>
-                        </div>
-                    )}
-
-                    {/* Meetings Grid */}
-                    {!loading && meetings.length > 0 && (
-                        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-                            {meetings.map((meeting, index) => (
-                                <div
-                                    key={index}
-                                    className="group bg-slate-900 rounded-xl border border-slate-800 hover:border-emerald-600 transition-all duration-300 overflow-hidden"
-                                >
-                                    <div className="p-6">
-                                        {/* Meeting Icon */}
-                                        <div className="w-12 h-12 rounded-lg bg-emerald-950 border border-emerald-800 flex items-center justify-center mb-4 group-hover:bg-emerald-600 group-hover:border-emerald-600 transition">
-                                            <Video className="w-6 h-6 text-emerald-400 group-hover:text-white transition" />
-                                        </div>
-
-                                        {/* Meeting Code */}
-                                        <div className="mb-4">
-                                            <p className="text-xs text-slate-500 uppercase tracking-wider mb-1">Meeting Code</p>
-                                            <p className="text-lg font-semibold text-white font-mono">
-                                                {meeting.meetingCode}
-                                            </p>
-                                        </div>
-
-                                        {/* Meeting Details */}
-                                        <div className="space-y-2 mb-4">
-                                            <div className="flex items-center gap-2 text-sm text-slate-400">
-                                                <Calendar className="w-4 h-4" />
-                                                <span>{formatDate(meeting.date)}</span>
-                                            </div>
-                                            <div className="flex items-center gap-2 text-sm text-slate-400">
-                                                <Clock className="w-4 h-4" />
-                                                <span>{formatTime(meeting.date)}</span>
-                                            </div>
-                                        </div>
-
-                                        {/* Rejoin Button */}
-                                        <button
-                                            onClick={() => handleRejoinMeeting(meeting.meetingCode)}
-                                            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-950 border border-slate-700 hover:border-emerald-600 hover:bg-slate-950 text-white font-medium transition group-hover:border-emerald-600"
-                                        >
-                                            Rejoin Meeting <ArrowRight className="w-4 h-4" />
-                                        </button>
-                                    </div>
-                                </div>
-                            ))}
-                        </div>
-                    )}
-
-                    {/* Statistics */}
-                    {!loading && meetings.length > 0 && (
-                        <div className="mt-8 p-6 rounded-xl bg-slate-900/50 border border-slate-800">
-                            <div className="flex items-center justify-between">
-                                <div>
-                                    <p className="text-sm text-slate-400 mb-1">Total Meetings</p>
-                                    <p className="text-2xl font-bold text-white">{meetings.length}</p>
-                                </div>
-                                <div className="w-12 h-12 rounded-lg bg-emerald-950 border border-emerald-800 flex items-center justify-center">
-                                    <Video className="w-6 h-6 text-emerald-400" />
-                                </div>
-                            </div>
-                        </div>
-                    )}
-                </div>
-            </main>
-
-            {/* Decorative Glow */}
-            <div className="fixed top-1/3 left-1/2 transform -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-emerald-600/10 rounded-full blur-3xl pointer-events-none -z-10"></div>
+            <div className="flex items-center gap-3">
+              <button
+                onClick={() => navigate("/home")}
+                className="flex items-center gap-2 px-4 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-900 transition cursor-pointer"
+              >
+                <Home className="w-4 h-4" />
+                <span className="hidden sm:inline">Back to Home</span>
+              </button>
+              <UserMenu tone="dark" />
+            </div>
+          </div>
         </div>
-    );
+      </nav>
+
+      {/* Main Content */}
+      <main className="pt-24 pb-16 px-4">
+        <div className="max-w-5xl mx-auto">
+          <div className="mb-6">
+            <h1 className="text-4xl font-bold mb-2 text-white">Meeting History</h1>
+            <p className="text-slate-400">
+              Revisit, rejoin, share, or inspect attendance for your meetings
+            </p>
+          </div>
+
+          {/* Filters & Search (Task 5.9) */}
+          <div className="mb-6 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            <div className="inline-flex rounded-xl bg-slate-900 border border-slate-800 p-1 self-start">
+              <button
+                type="button"
+                onClick={() => setFilter("all")}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition cursor-pointer ${
+                  filter === "all"
+                    ? "bg-emerald-600 text-white"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilter("hosted")}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition cursor-pointer ${
+                  filter === "hosted"
+                    ? "bg-emerald-600 text-white"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Hosted by me
+              </button>
+            </div>
+
+            <div className="relative flex-1 sm:max-w-xs">
+              <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search by title or code..."
+                className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-transparent"
+              />
+            </div>
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className="mb-6 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-300"
+            >
+              {error}
+            </div>
+          )}
+
+          {loading && (
+            <div className="flex items-center justify-center py-20">
+              <div className="w-8 h-8 border-4 border-emerald-600 border-t-transparent rounded-full animate-spin" />
+            </div>
+          )}
+
+          {!loading && meetings.length === 0 && (
+            <div className="text-center py-20">
+              <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-slate-900 border border-slate-800 mb-4">
+                <Inbox className="w-8 h-8 text-slate-600" />
+              </div>
+              {isFiltered ? (
+                <>
+                  <h3 className="text-xl font-semibold text-white mb-2">
+                    No matching meetings found
+                  </h3>
+                  <p className="text-slate-400 mb-6">
+                    Try a different search term or switch back to All meetings.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilter("all");
+                      setSearch("");
+                    }}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white text-sm font-medium transition cursor-pointer"
+                  >
+                    Clear filters
+                  </button>
+                </>
+              ) : (
+                <>
+                  <h3 className="text-xl font-semibold text-white mb-2">
+                    No meetings yet. Start your first meeting
+                  </h3>
+                  <p className="text-slate-400 mb-6">
+                    Meetings you host or join will appear here.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/home")}
+                    className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium transition cursor-pointer"
+                  >
+                    Start your first meeting <ArrowRight className="w-4 h-4" />
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          {!loading && meetings.length > 0 && (
+            <>
+              <div className="space-y-4">
+                {meetings.map((meeting) => (
+                  <div
+                    key={meeting.id}
+                    className="rounded-2xl bg-slate-900 border border-slate-800 p-5 flex flex-col md:flex-row md:items-center md:justify-between gap-4"
+                  >
+                    <div className="space-y-2 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-lg font-semibold text-white truncate">
+                          {meeting.title}
+                        </h3>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-xs font-medium border capitalize ${
+                            STATUS_STYLES[meeting.status] || STATUS_STYLES.ended
+                          }`}
+                        >
+                          {meeting.status}
+                        </span>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-xs font-medium border ${
+                            ROLE_STYLES[meeting.role] || ROLE_STYLES.Participant
+                          }`}
+                        >
+                          {meeting.role}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-400">
+                        <span className="font-mono text-slate-300">{meeting.code}</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <Calendar className="w-3.5 h-3.5 text-slate-500" />
+                          {formatDateTime(meeting.date)}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5 text-slate-500" />
+                          Stayed {formatDuration(meeting.durationSec)}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-slate-500" />
+                          {meeting.participantCount === 1
+                            ? "1 participant"
+                            : `${meeting.participantCount} participants`}
+                        </span>
+                        {meeting.role !== "Host" && <span>Host: {meeting.hostName}</span>}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {meeting.canRejoin && (
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/${meeting.code}`)}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition cursor-pointer"
+                        >
+                          <Video className="w-4 h-4" />
+                          Rejoin
+                        </button>
+                      )}
+
+                      {meeting.role === "Host" && (
+                        <button
+                          type="button"
+                          onClick={() => setAttendanceCode(meeting.code)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-sm font-medium transition cursor-pointer"
+                        >
+                          <ClipboardList className="w-4 h-4" />
+                          View attendance
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleCopyLink(meeting)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-sm font-medium transition cursor-pointer"
+                      >
+                        {copiedCode === meeting.code ? (
+                          <>
+                            <Check className="w-4 h-4 text-emerald-400" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-4 h-4" />
+                            Copy link
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleRemove(meeting.code)}
+                        disabled={removingCode === meeting.code}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-red-500/20 border border-slate-700 hover:border-red-500/40 text-slate-300 hover:text-red-300 disabled:opacity-50 text-sm font-medium transition cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        {removingCode === meeting.code ? "Removing..." : "Remove"}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {hasMore && (
+                <div className="mt-8 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={handleLoadMore}
+                    disabled={loadingMore}
+                    className="px-6 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sm font-semibold text-white disabled:opacity-60 transition cursor-pointer"
+                  >
+                    {loadingMore ? "Loading..." : "Load more"}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </main>
+
+      <AttendanceModal
+        meetingCode={attendanceCode}
+        onClose={() => setAttendanceCode(null)}
+      />
+    </div>
+  );
 }
 
 export default withAuth(History);
