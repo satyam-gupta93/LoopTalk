@@ -1,7 +1,9 @@
 
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useContext, useEffect, useRef, useState } from 'react'
 import io from "socket.io-client";
 import server from '../../environment';
+import { AuthContext } from '../contexts/AuthContext';
+import MeetingSettingsPanel from '../components/MeetingSettingsPanel';
 import { 
   Video,
   VideoOff,
@@ -12,6 +14,7 @@ import {
   MonitorX,
   MessageSquare,
   Send,
+  Settings,
   X
 } from 'lucide-react';
 
@@ -29,7 +32,35 @@ const peerConfigConnections = {
     iceCandidatePoolSize: 10
 }
 
-const VideoMeet = () => {
+const VideoMeet = ({ meetingCode, initialPreview }) => {
+
+    const { userData, getAccessToken } = useContext(AuthContext);
+
+    // Task 5.6 — Live meeting settings and the current user's role.
+    const [meetingSettings, setMeetingSettings] = useState(initialPreview?.settings || {});
+    const [hasMeetingPassword, setHasMeetingPassword] = useState(Boolean(initialPreview?.hasPassword));
+    const [settingsOpen, setSettingsOpen] = useState(false);
+    const [notices, setNotices] = useState([]);
+
+    const currentUserId = userData?.id ? String(userData.id) : null;
+    const isHost = Boolean(currentUserId && initialPreview?.hostId && String(initialPreview.hostId) === currentUserId);
+    const isCoHost = Boolean(currentUserId && (initialPreview?.coHostIds || []).map(String).includes(currentUserId));
+    const isPrivileged = isHost || isCoHost;
+
+    const canChat = isPrivileged || meetingSettings.allowChat !== false;
+    const canShareScreen = isPrivileged || meetingSettings.allowScreenShare !== false;
+    const canUnmute = isPrivileged || meetingSettings.allowSelfUnmute !== false;
+
+    const settingsRef = useRef(meetingSettings);
+    settingsRef.current = meetingSettings;
+
+    const pushNotice = (text) => {
+        const id = `${Date.now()}-${Math.random()}`;
+        setNotices((prev) => [...prev, { id, text }]);
+        setTimeout(() => {
+            setNotices((prev) => prev.filter((notice) => notice.id !== id));
+        }, 5000);
+    };
 
     var socketRef = useRef();
     let socketIdRef = useRef();
@@ -119,8 +150,10 @@ const VideoMeet = () => {
     }, [video, audio])
 
     let getMedia = () => {
-        setVideo(videoAvailable);
-        setAudio(audioAvailable);
+        // Entry settings apply to participants; host and co-hosts join as they choose.
+        const applyEntryRules = !isPrivileged;
+        setVideo(videoAvailable && !(applyEntryRules && settingsRef.current.cameraOffOnEntry));
+        setAudio(audioAvailable && !(applyEntryRules && settingsRef.current.muteOnEntry));
         connectToSocketServer();
     }
 
@@ -254,9 +287,31 @@ const VideoMeet = () => {
 
         socketRef.current.on('signal', gotMessageFromServer)
 
-        socketRef.current.on('connect', () => {
-            // NEW: Send username along with join-call
-            socketRef.current.emit('join-call', window.location.href, username)
+        socketRef.current.on('meeting-settings-updated', (payload) => {
+            applySettingsUpdateRef.current?.(payload)
+        })
+
+        socketRef.current.on('chat-blocked', (text) => {
+            pushNotice(text || "The host has disabled chat.")
+        })
+
+        socketRef.current.on('meeting-ended', () => {
+            try {
+                let tracks = localVideoref.current.srcObject.getTracks()
+                tracks.forEach(track => track.stop())
+            } catch (e) { }
+            window.location.href = `/${meetingCode}`
+        })
+
+        socketRef.current.on('connect', async () => {
+            // The access token lets the server recognise the host and co-hosts.
+            let accessToken = null
+            if (userData) {
+                try {
+                    accessToken = await getAccessToken()
+                } catch (e) { }
+            }
+            socketRef.current.emit('join-call', window.location.href, username, accessToken)
             socketIdRef.current = socketRef.current.id
 
             socketRef.current.on('chat-message', addMessage)
@@ -376,6 +431,10 @@ const VideoMeet = () => {
     }
     
     let handleAudio = () => {
+        if (!audio && !canUnmute) {
+            pushNotice("The host has disabled unmuting.")
+            return
+        }
         setAudio(!audio)
     }
 
@@ -386,10 +445,42 @@ const VideoMeet = () => {
     }, [screen])
     
     let handleScreen = () => {
+        if (!screen && !canShareScreen) {
+            pushNotice("The host has disabled screen sharing.")
+            return
+        }
         setScreen(!screen);
     }
 
+    // Stopping tracks programmatically doesn't fire `onended`, so switch back to the camera here.
+    const stopScreenShare = () => {
+        try {
+            window.localStream.getTracks().forEach(track => track.stop())
+        } catch (e) { }
+        setScreen(false)
+        getUserMedia()
+    }
+
+    const applySettingsUpdate = (payload) => {
+        if (!payload?.settings) return
+        setMeetingSettings(payload.settings)
+        setHasMeetingPassword(Boolean(payload.hasPassword))
+        ;(payload.notices || []).forEach(pushNotice)
+
+        if (!isPrivileged && payload.settings.allowScreenShare === false && screen) {
+            stopScreenShare()
+        }
+    }
+
+    // Socket handlers are registered once, so they call the latest version through this ref.
+    const applySettingsUpdateRef = useRef(applySettingsUpdate)
+    applySettingsUpdateRef.current = applySettingsUpdate
+
     let handleEndCall = () => {
+        try {
+            socketRef.current?.emit("leave-call")
+            socketRef.current?.disconnect()
+        } catch (e) { }
         try {
             let tracks = localVideoref.current.srcObject.getTracks()
             tracks.forEach(track => track.stop())
@@ -421,7 +512,7 @@ const VideoMeet = () => {
     };
 
     let sendMessage = () => {
-        console.log(socketRef.current);
+        if (!canChat || !message.trim()) return;
         socketRef.current.emit('chat-message', message, username)
         setMessage("");
     }
@@ -476,6 +567,17 @@ let connect = () => {
                                     <Video className="w-5 h-5" />
                                     Connect
                                 </button>
+
+                                {isPrivileged && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setSettingsOpen(true)}
+                                        className="w-full px-6 py-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-medium transition flex items-center justify-center gap-2 cursor-pointer"
+                                    >
+                                        <Settings className="w-5 h-5" />
+                                        Meeting settings
+                                    </button>
+                                )}
                             </div>
 
                             <div className="relative rounded-xl overflow-hidden bg-slate-800 border border-slate-700">
@@ -538,13 +640,15 @@ let connect = () => {
                                             type="text"
                                             value={message}
                                             onChange={(e) => setMessage(e.target.value)}
-                                            placeholder="Type your message..."
-                                            className="flex-1 px-4 py-3 bg-slate-800 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-transparent transition"
-                                            onKeyPress={(e) => e.key === 'Enter' && sendMessage()}
+                                            placeholder={canChat ? "Type your message..." : "The host has disabled chat."}
+                                            disabled={!canChat}
+                                            className="flex-1 px-4 py-3 bg-slate-800 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-transparent transition disabled:opacity-60 disabled:cursor-not-allowed"
+                                            onKeyDown={(e) => e.key === 'Enter' && sendMessage()}
                                         />
                                         <button
                                             onClick={sendMessage}
-                                            className="px-4 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition"
+                                            disabled={!canChat}
+                                            className="px-4 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition disabled:opacity-50 disabled:cursor-not-allowed"
                                         >
                                             <Send className="w-5 h-5" />
                                         </button>
@@ -608,11 +712,12 @@ let connect = () => {
 
                                 <button
                                     onClick={handleAudio}
+                                    title={!audio && !canUnmute ? "The host has disabled unmuting" : undefined}
                                     className={`p-4 rounded-xl transition ${
                                         audio 
                                             ? 'bg-slate-800 hover:bg-slate-700 text-white' 
                                             : 'bg-red-600 hover:bg-red-700 text-white'
-                                    }`}
+                                    } ${!audio && !canUnmute ? 'opacity-50 cursor-not-allowed' : ''}`}
                                 >
                                     {audio ? <Mic className="w-6 h-6" /> : <MicOff className="w-6 h-6" />}
                                 </button>
@@ -627,11 +732,12 @@ let connect = () => {
                                 {screenAvailable && (
                                     <button
                                         onClick={handleScreen}
+                                        title={!screen && !canShareScreen ? "The host has disabled screen sharing" : undefined}
                                         className={`p-4 rounded-xl transition ${
                                             screen 
                                                 ? 'bg-emerald-600 hover:bg-emerald-700 text-white' 
                                                 : 'bg-slate-800 hover:bg-slate-700 text-white'
-                                        }`}
+                                        } ${!screen && !canShareScreen ? 'opacity-50 cursor-not-allowed' : ''}`}
                                     >
                                         {screen ? <MonitorUp className="w-6 h-6" /> : <MonitorX className="w-6 h-6" />}
                                     </button>
@@ -651,10 +757,49 @@ let connect = () => {
                                         </span>
                                     )}
                                 </button>
+
+                                {isPrivileged && (
+                                    <button
+                                        onClick={() => setSettingsOpen(true)}
+                                        aria-label="Meeting settings"
+                                        className="p-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white transition"
+                                    >
+                                        <Settings className="w-6 h-6" />
+                                    </button>
+                                )}
                             </div>
                         </div>
                     </div>
                 </div>
+            )}
+
+            {notices.length > 0 && (
+                <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[70] flex flex-col items-center gap-2 pointer-events-none">
+                    {notices.map((notice) => (
+                        <div
+                            key={notice.id}
+                            role="status"
+                            className="px-4 py-2 rounded-full bg-slate-800/95 border border-slate-700 text-sm text-white shadow-lg"
+                        >
+                            {notice.text}
+                        </div>
+                    ))}
+                </div>
+            )}
+
+            {isPrivileged && (
+                <MeetingSettingsPanel
+                    isOpen={settingsOpen}
+                    onClose={() => setSettingsOpen(false)}
+                    meetingCode={meetingCode}
+                    settings={meetingSettings}
+                    hasPassword={hasMeetingPassword}
+                    isHost={isHost}
+                    onSaved={(meeting) => {
+                        setMeetingSettings(meeting.settings)
+                        setHasMeetingPassword(Boolean(meeting.hasPassword))
+                    }}
+                />
             )}
         </div>
   )

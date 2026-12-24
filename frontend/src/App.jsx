@@ -5,7 +5,7 @@ import Authentication from './pages/Authentication.jsx';
 import { AuthProvider } from './contexts/AuthContext';
 import ProtectedRoute from './components/ProtectedRoute.jsx';
 import VerifyEmailBanner from './components/VerifyEmailBanner.jsx';
-import VideoMeet from './pages/VideoMeet';
+import MeetingRoute from './pages/MeetingRoute.jsx';
 import Home from './pages/Home.jsx';
 import History from './pages/History.jsx';
 import VerifyEmail from './pages/VerifyEmail.jsx';
@@ -46,7 +46,7 @@ function App() {
               </ProtectedRoute>
             }
           />
-          <Route path='/:url' element={<VideoMeet />} />
+          <Route path='/:url' element={<MeetingRoute />} />
         </Routes>
         </AuthProvider>
       </Router>

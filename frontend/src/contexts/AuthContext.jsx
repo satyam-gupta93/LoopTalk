@@ -544,6 +544,77 @@ export const AuthProvider = ({ children }) => {
         });
     };
 
+    const createMeeting = async (payload = {}) => {
+        const request = await authRequest({
+            method: "post",
+            url: `${server}/api/meetings`,
+            data: payload,
+        });
+        return request.data;
+    };
+
+    const createInstantMeeting = async () => createMeeting();
+
+    const endMeeting = async (code) => {
+        const request = await authRequest({
+            method: "post",
+            url: `${server}/api/meetings/${encodeURIComponent(code)}/end`,
+        });
+        return request.data;
+    };
+
+    const restartMeeting = async (code) => {
+        const request = await authRequest({
+            method: "post",
+            url: `${server}/api/meetings/${encodeURIComponent(code)}/restart`,
+        });
+        return request.data;
+    };
+
+    const updateMeetingSettings = async (code, payload) => {
+        const request = await authRequest({
+            method: "patch",
+            url: `${server}/api/meetings/${encodeURIComponent(code)}/settings`,
+            data: payload,
+        });
+        return request.data;
+    };
+
+    const getMeetingHistory = async (params = {}) => {
+        const request = await authRequest({
+            method: "get",
+            url: `${server}/api/meetings/history`,
+            params,
+        });
+        return request.data;
+    };
+
+    const hideMeetingFromHistory = async (code) => {
+        const request = await authRequest({
+            method: "delete",
+            url: `${server}/api/meetings/history/${encodeURIComponent(code)}`,
+        });
+        return request.data;
+    };
+
+    const getMeetingAttendance = async (code) => {
+        const request = await authRequest({
+            method: "get",
+            url: `${server}/api/meetings/${encodeURIComponent(code)}/attendance`,
+        });
+        return request.data;
+    };
+
+    // Fresh access token for identifying this user to the meeting socket, or null when signed out.
+    const getAccessToken = async () => {
+        const secondsLeft = (accessExpiresAtRef.current - Date.now()) / 1000;
+        if (!accessTokenRef.current || secondsLeft <= REQUEST_EXPIRY_MARGIN_SECONDS) {
+            const status = await renew();
+            if (status !== "ok") return null;
+        }
+        return accessTokenRef.current;
+    };
+
     return (
         <AuthContext.Provider
             value={{
@@ -577,6 +648,15 @@ export const AuthProvider = ({ children }) => {
                 verifyOAuthCompletionEmail,
                 getHistoryOfUser,
                 addToUserHistory,
+                createMeeting,
+                createInstantMeeting,
+                endMeeting,
+                restartMeeting,
+                updateMeetingSettings,
+                getMeetingHistory,
+                hideMeetingFromHistory,
+                getMeetingAttendance,
+                getAccessToken,
             }}
         >
             {children}
