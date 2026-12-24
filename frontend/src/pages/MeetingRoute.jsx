@@ -87,14 +87,32 @@ export default function MeetingRoute() {
   const [preview, setPreview] = useState(location.state?.preview || null);
   const [errorCode, setErrorCode] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
+  const [errorSubtitle, setErrorSubtitle] = useState("");
+  const [retryUntil, setRetryUntil] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [restarting, setRestarting] = useState(false);
   const [guestPass, setGuestPass] = useState(() => (code ? getStoredGuestPass(code) : null));
   const [guestError, setGuestError] = useState("");
 
+  // Task 8.5 — Live countdown for the 1-minute "Try again" block after being denied.
+  useEffect(() => {
+    if (!retryUntil || retryUntil <= Date.now()) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= retryUntil) clearInterval(id);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [retryUntil]);
+
   // Task 6.1 — The server refused this connection; send the user back to the right entry screen.
-  const handleJoinRejected = ({ code: rejectCode, message } = {}) => {
-    clearStoredGuestPass(code);
-    setGuestPass(null);
+  const handleJoinRejected = ({ code: rejectCode, message, customMessage = "", retryAfterMs = 0 } = {}) => {
+    // Waiting-room outcomes keep the guest pass so the person can ask again.
+    if (rejectCode !== "WAITING_ROOM_DENIED" && rejectCode !== "WAITING_ROOM_EXPIRED") {
+      clearStoredGuestPass(code);
+      setGuestPass(null);
+    }
     if (rejectCode === "SIGN_IN_REQUIRED") {
       setPreview((prev) => (prev ? { ...prev, allowGuests: false } : prev));
     } else if (rejectCode === "GUEST_PASS_INVALID") {
@@ -102,6 +120,8 @@ export default function MeetingRoute() {
     } else {
       setErrorCode(rejectCode || "");
       setErrorMessage(message || "Something went wrong. Please try again shortly.");
+      setErrorSubtitle(customMessage || "");
+      setRetryUntil(retryAfterMs > 0 ? Date.now() + retryAfterMs : 0);
     }
   };
 
@@ -197,9 +217,13 @@ export default function MeetingRoute() {
       }
     };
 
+    const remainingSec = retryUntil > nowMs ? Math.ceil((retryUntil - nowMs) / 1000) : 0;
+    const formatCooldown = (secs) => `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+
     return (
       <StatusCard
         title={errorMessage}
+        subtitle={errorSubtitle || undefined}
         action={
           errorCode === "MEETING_ENDED" && isHost ? (
             <button
@@ -209,6 +233,32 @@ export default function MeetingRoute() {
               className="inline-flex items-center justify-center px-6 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold transition cursor-pointer"
             >
               {restarting ? "Starting..." : "Start again"}
+            </button>
+          ) : errorCode === "WAITING_ROOM_DENIED" ? (
+            <button
+              type="button"
+              disabled={remainingSec > 0}
+              onClick={() => {
+                setErrorCode("");
+                setErrorMessage("");
+                setErrorSubtitle("");
+                setRetryUntil(0);
+              }}
+              className="inline-flex items-center justify-center px-6 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-semibold transition cursor-pointer"
+            >
+              {remainingSec > 0 ? `Try again in ${formatCooldown(remainingSec)}` : "Try again"}
+            </button>
+          ) : errorCode === "WAITING_ROOM_EXPIRED" ? (
+            <button
+              type="button"
+              onClick={() => {
+                setErrorCode("");
+                setErrorMessage("");
+                setErrorSubtitle("");
+              }}
+              className="inline-flex items-center justify-center px-6 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition cursor-pointer"
+            >
+              Ask again
             </button>
           ) : null
         }
