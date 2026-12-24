@@ -82,7 +82,10 @@ export default function Authentication() {
   // State updates are async, so two clicks in the same frame could both see
   // isSubmitting === false. The ref blocks the second one immediately.
   const submittingRef = useRef(false);
-  const [formState, setFormState] = useState(0); // 0 = login, 1 = register
+  // 0 = login, 1 = register (?mode=signup opens the register form)
+  const [formState, setFormState] = useState(() =>
+    new URLSearchParams(window.location.search).get('mode') === 'signup' ? 1 : 0
+  );
 
   const location = useLocation();
   const navigate = useNavigate();
