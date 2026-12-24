@@ -1,32 +1,30 @@
 import { Attendance } from "../models/attendanceModel.js";
 import { Meeting } from "../models/meetingModel.js";
+import { resolveRole } from "./roles.js";
 
 const RECONNECT_MERGE_WINDOW_MS = 30 * 1000;
 
 const computeTotalDurationSec = (visits) =>
   visits.reduce((sum, visit) => sum + (Number(visit.durationSec) || 0), 0);
 
-const resolveRole = (meeting, userId) => {
-  if (!userId) return "guest";
-  const id = String(userId);
-  if (meeting.hostId && String(meeting.hostId) === id) return "host";
-  if ((meeting.coHostIds || []).some((coHostId) => String(coHostId) === id)) return "cohost";
-  return "participant";
-};
-
 // Task 5.7 — Record a participant joining a meeting.
 // Reconnecting within 30 seconds of a connection drop merges into the same visit.
-export const recordJoin = async ({ code, userId = null, displayName = "Anonymous" }) => {
+export const recordJoin = async ({
+  code,
+  userId = null,
+  guestId = null,
+  displayName = "Anonymous",
+}) => {
   if (!code) return null;
   const normalizedCode = String(code).trim().toLowerCase();
-  const meeting = await Meeting.findOne({ code: normalizedCode }).select("code hostId coHostIds");
+  const meeting = await Meeting.findOne({ code: normalizedCode }).select("code hostId coHostIds coHostGuestIds");
   if (!meeting) return null;
 
   const cleanName = String(displayName || "Anonymous").trim() || "Anonymous";
   const participantKey = userId
     ? `user:${String(userId)}`
-    : `guest:${cleanName.toLowerCase()}`;
-  const role = resolveRole(meeting, userId);
+    : `guest:${guestId || cleanName.toLowerCase()}`;
+  const role = resolveRole(meeting, { userId, guestId });
   const now = new Date();
 
   let attendance = await Attendance.findOne({

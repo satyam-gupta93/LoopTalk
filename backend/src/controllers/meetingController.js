@@ -4,6 +4,9 @@ import { Meeting } from "../models/meetingModel.js";
 import { Attendance } from "../models/attendanceModel.js";
 import { generateMeetingCode, MEETING_CODE_REGEX } from "../utils/meetingCode.js";
 import { closeAllOpenVisitsForMeeting } from "../utils/attendance.js";
+import { signGuestPass, validateGuestName } from "../utils/guestPass.js";
+import { resolveRole } from "../utils/roles.js";
+import { ACTIONS, assertPermission } from "../utils/permissions.js";
 import {
   getActiveParticipantCount,
   cancelEmptyRoomTimer,
@@ -48,10 +51,7 @@ const idOf = (value) => (value?._id ? value._id.toString() : value?.toString() |
 
 const getMeetingRole = (meeting, userId) => {
   if (!userId) return "participant";
-  const id = String(userId);
-  if (idOf(meeting.hostId) === id) return "host";
-  if ((meeting.coHostIds || []).some((coHostId) => idOf(coHostId) === id)) return "cohost";
-  return "participant";
+  return resolveRole(meeting, { userId });
 };
 
 const MAX_CODE_ATTEMPTS = 5;
@@ -146,6 +146,7 @@ export const createMeeting = async (req, res) => {
         created = await Meeting.create({
           code,
           hostId: user._id,
+          creatorId: user._id,
           title,
           status: "created",
           settings,
@@ -215,6 +216,8 @@ export const getMeetingPreview = async (req, res) => {
       status: meeting.status,
       hostId: idOf(meeting.hostId),
       coHostIds: (meeting.coHostIds || []).map(idOf),
+      // Task 7.7 — The creator regains host on return unless hosting was handed over manually.
+      returningCreatorId: meeting.hostManuallyTransferred ? null : idOf(meeting.creatorId),
       settings: publicSettings(meeting.settings),
       host: {
         name: meeting.hostId?.name || meeting.hostId?.username || "Deleted user",
@@ -258,6 +261,68 @@ export const getMeetingPreview = async (req, res) => {
   }
 };
 
+// Task 6.1 — Issue a 12-hour guest pass valid only for this meeting, when the host allows guests.
+export const issueGuestPass = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        code: "INVALID_CODE",
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode }).select("code status settings");
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        code: "NOT_FOUND",
+        message: "Meeting not found",
+      });
+    }
+
+    if (meeting.status === "ended") {
+      return res.status(httpStatus.GONE).json({
+        success: false,
+        code: "MEETING_ENDED",
+        message: "This meeting has ended",
+      });
+    }
+
+    if (meeting.settings?.allowGuests === false) {
+      return res.status(httpStatus.FORBIDDEN).json({
+        success: false,
+        code: "GUESTS_NOT_ALLOWED",
+        message: "Sign in to join this meeting",
+      });
+    }
+
+    const { name, error } = validateGuestName(req.body?.displayName);
+    if (error) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Please fix the errors below.",
+        errors: { displayName: error },
+      });
+    }
+
+    const pass = signGuestPass({ meetingCode: meeting.code, displayName: name });
+    return res.status(httpStatus.CREATED).json({
+      success: true,
+      guestPass: pass.token,
+      displayName: name,
+      expiresAt: pass.expiresAt,
+    });
+  } catch (error) {
+    console.error("Issue guest pass error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
 // Task 5.5 — Host ends a meeting for everyone.
 export const endMeeting = async (req, res) => {
   try {
@@ -277,10 +342,13 @@ export const endMeeting = async (req, res) => {
       });
     }
 
-    if (!meeting.hostId || !meeting.hostId.equals(req.user._id)) {
+    const actorRole = getMeetingRole(meeting, req.user._id);
+    const perm = assertPermission({ actorRole, action: ACTIONS.END_MEETING });
+    if (!perm.allowed) {
       return res.status(httpStatus.FORBIDDEN).json({
         success: false,
-        message: "Only the host can end this meeting for everyone.",
+        code: perm.code,
+        message: perm.message,
       });
     }
 
@@ -325,10 +393,13 @@ export const restartMeeting = async (req, res) => {
       });
     }
 
-    if (!meeting.hostId || !meeting.hostId.equals(req.user._id)) {
+    const actorRole = getMeetingRole(meeting, req.user._id);
+    const perm = assertPermission({ actorRole, action: ACTIONS.RESTART_MEETING });
+    if (!perm.allowed) {
       return res.status(httpStatus.FORBIDDEN).json({
         success: false,
-        message: "Only the host can start this meeting again.",
+        code: perm.code,
+        message: perm.message,
       });
     }
 
@@ -371,10 +442,12 @@ export const updateMeetingSettings = async (req, res) => {
     }
 
     const role = getMeetingRole(meeting, req.user._id);
-    if (role === "participant") {
+    const perm = assertPermission({ actorRole: role, action: ACTIONS.CHANGE_SETTINGS });
+    if (!perm.allowed) {
       return res.status(httpStatus.FORBIDDEN).json({
         success: false,
-        message: "Only the host and co-hosts can change meeting settings.",
+        code: perm.code,
+        message: perm.message,
       });
     }
 
@@ -590,10 +663,13 @@ export const getMeetingAttendance = async (req, res) => {
       });
     }
 
-    if (!meeting.hostId || !meeting.hostId.equals(req.user._id)) {
+    const actorRole = getMeetingRole(meeting, req.user._id);
+    const perm = assertPermission({ actorRole, action: ACTIONS.VIEW_ATTENDANCE });
+    if (!perm.allowed) {
       return res.status(httpStatus.FORBIDDEN).json({
         success: false,
-        message: "Only the host can view attendance.",
+        code: perm.code,
+        message: perm.message,
       });
     }
 

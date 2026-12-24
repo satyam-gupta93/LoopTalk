@@ -2,7 +2,8 @@ import React, { useContext, useEffect, useState } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router-dom";
 import { AuthContext } from "../contexts/AuthContext";
 import { extractMeetingCode } from "../utils/meetingCode";
-import { fetchMeetingPreview } from "../utils/meetingApi";
+import { clearStoredGuestPass, fetchMeetingPreview, getStoredGuestPass } from "../utils/meetingApi";
+import GuestJoinForm from "../components/GuestJoinForm";
 import VideoMeet from "./VideoMeet";
 
 const StatusCard = ({ title, subtitle, action }) => (
@@ -77,7 +78,7 @@ const PreviewBanner = ({ preview }) => {
 export default function MeetingRoute() {
   const { url } = useParams();
   const location = useLocation();
-  const { userData, restartMeeting } = useContext(AuthContext);
+  const { userData, isLoading: authLoading, restartMeeting } = useContext(AuthContext);
 
   const code = extractMeetingCode(url || "");
   const needsNormalization = Boolean(code && (url !== code || location.search || location.hash));
@@ -87,6 +88,22 @@ export default function MeetingRoute() {
   const [errorCode, setErrorCode] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
   const [restarting, setRestarting] = useState(false);
+  const [guestPass, setGuestPass] = useState(() => (code ? getStoredGuestPass(code) : null));
+  const [guestError, setGuestError] = useState("");
+
+  // Task 6.1 — The server refused this connection; send the user back to the right entry screen.
+  const handleJoinRejected = ({ code: rejectCode, message } = {}) => {
+    clearStoredGuestPass(code);
+    setGuestPass(null);
+    if (rejectCode === "SIGN_IN_REQUIRED") {
+      setPreview((prev) => (prev ? { ...prev, allowGuests: false } : prev));
+    } else if (rejectCode === "GUEST_PASS_INVALID") {
+      setGuestError(message);
+    } else {
+      setErrorCode(rejectCode || "");
+      setErrorMessage(message || "Something went wrong. Please try again shortly.");
+    }
+  };
 
   const loadPreview = async (targetCode) => {
     setLoading(true);
@@ -140,7 +157,7 @@ export default function MeetingRoute() {
     return <Navigate to={`/${code}`} replace state={location.state} />;
   }
 
-  if (loading) {
+  if (loading || authLoading) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="text-sm font-medium text-slate-600">Checking meeting...</div>
@@ -155,8 +172,12 @@ export default function MeetingRoute() {
   const isCoHost =
     Boolean(userData?.id) &&
     (preview?.coHostIds || []).map(String).includes(String(userData.id));
-  // Host and co-hosts bypass the meeting lock.
-  const lockBypassed = errorCode === "MEETING_LOCKED" && (isHost || isCoHost);
+  const isReturningCreator =
+    Boolean(userData?.id) &&
+    Boolean(preview?.returningCreatorId) &&
+    String(userData.id) === String(preview.returningCreatorId);
+  // Host, co-hosts, and a creator about to reclaim host bypass the meeting lock.
+  const lockBypassed = errorCode === "MEETING_LOCKED" && (isHost || isCoHost || isReturningCreator);
 
   if (errorMessage && !lockBypassed) {
 
@@ -195,11 +216,61 @@ export default function MeetingRoute() {
     );
   }
 
+  if (!userData) {
+    const next = encodeURIComponent(`/${code}`);
+
+    if (preview && preview.allowGuests === false) {
+      return (
+        <StatusCard
+          title="Sign in to join this meeting"
+          subtitle="The host only allows people with a LoopTalk account."
+          action={
+            <>
+              <Link
+                to={`/auth?next=${next}`}
+                className="inline-flex items-center justify-center px-6 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition"
+              >
+                Sign In
+              </Link>
+              <Link
+                to={`/auth?mode=signup&next=${next}`}
+                className="inline-flex items-center justify-center px-6 py-3 rounded-lg border border-emerald-600 text-emerald-700 hover:bg-emerald-50 text-sm font-semibold transition"
+              >
+                Sign Up
+              </Link>
+            </>
+          }
+        />
+      );
+    }
+
+    if (!guestPass) {
+      return (
+        <GuestJoinForm
+          key={guestError}
+          meetingCode={code}
+          meetingTitle={preview?.title}
+          initialError={guestError}
+          onJoined={(pass) => {
+            setGuestError("");
+            setGuestPass(pass);
+          }}
+        />
+      );
+    }
+  }
+
   return (
     <div className="min-h-screen flex flex-col">
       <PreviewBanner preview={preview} />
       <div className="flex-1">
-        <VideoMeet meetingCode={code} initialPreview={preview} />
+        <VideoMeet
+          key={code}
+          meetingCode={code}
+          initialPreview={preview}
+          guest={userData ? null : guestPass}
+          onJoinRejected={handleJoinRejected}
+        />
       </div>
     </div>
   );
