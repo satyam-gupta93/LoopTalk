@@ -34,6 +34,47 @@ const peerConfigConnections = {
     iceCandidatePoolSize: 10
 }
 
+const playArrivalChime = () => {
+    try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const now = ctx.currentTime;
+        const playTone = (freq, start, duration) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.setValueAtTime(freq, start);
+            gain.gain.setValueAtTime(0.0001, start);
+            gain.gain.exponentialRampToValueAtTime(0.12, start + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(start);
+            osc.stop(start + duration);
+        };
+        playTone(660, now, 0.14);
+        playTone(880, now + 0.12, 0.2);
+        setTimeout(() => ctx.close().catch(() => {}), 500);
+    } catch {
+        // Ignore if browser blocks autoplay audio before user interaction.
+    }
+};
+
+const formatWaitDuration = (joinedAt, nowMs) => {
+    const secs = Math.max(0, Math.floor((nowMs - (joinedAt || nowMs)) / 1000));
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return `${mins}:${String(rem).padStart(2, "0")}`;
+};
+
+const initialsOf = (name) => {
+    const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return "?";
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+};
+
 const VideoMeet = ({ meetingCode, initialPreview, guest = null, onJoinRejected }) => {
 
     const { userData, getAccessToken } = useContext(AuthContext);
@@ -61,9 +102,20 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, onJoinRejected }
     const [participantRoles, setParticipantRoles] = useState({});
     const [guestFlags, setGuestFlags] = useState({});
     const [showParticipants, setShowParticipants] = useState(false);
+    // Task 8.2 / 8.3 — Waiting room queue, arrival alert, and live wait-duration clock (host & co-hosts only).
+    const [waitingList, setWaitingList] = useState([]);
+    const [waitingAlert, setWaitingAlert] = useState(null);
+    const [waitingNow, setWaitingNow] = useState(() => Date.now());
     const isHost = myRole === "host";
     const isCoHost = myRole === "cohost";
     const isPrivileged = isHost || isCoHost;
+
+    useEffect(() => {
+        if (!isPrivileged || waitingList.length === 0) return;
+        setWaitingNow(Date.now());
+        const id = setInterval(() => setWaitingNow(Date.now()), 1000);
+        return () => clearInterval(id);
+    }, [isPrivileged, waitingList.length]);
 
     const canChat = isPrivileged || meetingSettings.allowChat !== false;
     const canShareScreen = isPrivileged || meetingSettings.allowScreenShare !== false;
@@ -85,6 +137,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, onJoinRejected }
     let socketIdRef = useRef();
 
     let localVideoref = useRef();
+    const waitingVideoRef = useRef(null);
 
     let [videoAvailable, setVideoAvailable] = useState(true);
     let [audioAvailable, setAudioAvailable] = useState(true);
@@ -448,7 +501,78 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, onJoinRejected }
         })
 
         socketRef.current.on('waiting-room', (payload) => {
-            setWaitingMessage(payload?.message || "Waiting for the host to let you in...")
+            setWaitingMessage(payload?.message || "The host will let you in soon.")
+        })
+
+        // Task 8.1 — Live host/co-host presence update while waiting.
+        socketRef.current.on('waiting-room-status', (payload) => {
+            if (payload?.message) {
+                setWaitingMessage(payload.message)
+            }
+        })
+
+        // Task 8.2 — Arrival alerts and waiting count badge (host & co-hosts only).
+        socketRef.current.on('waiting-room-updated', (payload) => {
+            const list = Array.isArray(payload?.waitingList) ? payload.waitingList : []
+            setWaitingList(list)
+            if (list.length === 0) {
+                setWaitingAlert(null)
+                return
+            }
+            if (payload?.arrival) {
+                setWaitingAlert(payload.arrival)
+                playArrivalChime()
+            } else {
+                setWaitingAlert((current) =>
+                    current && list.some((entry) => entry.socketId === current.socketId) ? current : null
+                )
+            }
+        })
+
+        // Task 8.2 / 8.4 — Admitted from the waiting room; immediately join the call.
+        socketRef.current.on('waiting-room-admitted', async () => {
+            setWaitingMessage("")
+            let accessToken = null
+            if (userData && !guest) {
+                try {
+                    accessToken = await getAccessToken()
+                } catch (e) { }
+            }
+            socketRef.current?.emit(
+                'join-call',
+                window.location.href,
+                username,
+                accessToken,
+                guest?.token || null,
+                meetingPassword,
+                false
+            )
+        })
+
+        // Task 8.7 — Nobody admitted or denied within 10 minutes.
+        socketRef.current.on('waiting-room-expired', (payload) => {
+            setWaitingMessage("")
+            try {
+                window.localStream?.getTracks().forEach(track => track.stop())
+            } catch (e) { }
+            onJoinRejectedRef.current?.({
+                code: "WAITING_ROOM_EXPIRED",
+                message: payload?.message || "No one responded. Please try again later.",
+            })
+        })
+
+        // Task 8.3 / 8.5 — Denied from waiting room.
+        socketRef.current.on('waiting-room-denied', (payload) => {
+            setWaitingMessage("")
+            try {
+                window.localStream?.getTracks().forEach(track => track.stop())
+            } catch (e) { }
+            onJoinRejectedRef.current?.({
+                code: "WAITING_ROOM_DENIED",
+                message: payload?.title || "The host didn't let you in",
+                customMessage: payload?.message || "",
+                retryAfterMs: payload?.retryAfterMs || 60000,
+            })
         })
 
         socketRef.current.on('self-info', (payload) => {
@@ -698,6 +822,48 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, onJoinRejected }
         });
     }
 
+    // Task 8.2 / 8.4 — Admit a waiting user from the arrival alert (or waiting list).
+    const handleAdmitWaiting = (targetSocketId) => {
+        if (!isPrivileged || !socketRef.current) return;
+        setWaitingAlert(null);
+        socketRef.current.emit("admit-waiting", { targetSocketId }, (res) => {
+            if (!res?.ok && res?.message) {
+                pushNotice(res.message);
+            }
+        });
+    }
+
+    // Task 8.4 — Admit everyone currently waiting at once.
+    const handleAdmitAllWaiting = () => {
+        if (!isPrivileged || !socketRef.current) return;
+        setWaitingAlert(null);
+        socketRef.current.emit("admit-all-waiting", (res) => {
+            if (!res?.ok && res?.message) {
+                pushNotice(res.message);
+            }
+        });
+    }
+
+    // Task 8.3 / 8.5 — Deny a waiting user with an optional short message.
+    const handleDenyWaiting = (targetSocketId) => {
+        if (!isPrivileged || !socketRef.current) return;
+        const customMessage = window.prompt(
+            "Optional message for this person (leave blank for none):",
+            ""
+        );
+        if (customMessage === null) return;
+        setWaitingAlert((cur) => (cur?.socketId === targetSocketId ? null : cur));
+        socketRef.current.emit(
+            "deny-waiting",
+            { targetSocketId, message: customMessage.trim() },
+            (res) => {
+                if (!res?.ok && res?.message) {
+                    pushNotice(res.message);
+                }
+            }
+        );
+    }
+
     // Stopping tracks programmatically doesn't fire `onended`, so switch back to the camera here.
     const stopScreenShare = () => {
         try {
@@ -721,6 +887,19 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, onJoinRejected }
     // Socket handlers are registered once, so they call the latest version through this ref.
     const applySettingsUpdateRef = useRef(applySettingsUpdate)
     applySettingsUpdateRef.current = applySettingsUpdate
+
+    useEffect(() => {
+        if (waitingMessage && waitingVideoRef.current && window.localStream) {
+            waitingVideoRef.current.srcObject = window.localStream;
+        }
+    }, [waitingMessage]);
+
+    const handleLeaveWaitingRoom = () => {
+        try {
+            socketRef.current?.emit("leave-waiting-room");
+        } catch (e) { }
+        handleEndCall();
+    };
 
     let handleEndCall = () => {
         try {
@@ -957,17 +1136,39 @@ let connect = () => {
                     </div>
                 </div>
             ) : waitingMessage ? (
-                <div className="flex flex-col items-center justify-center min-h-screen px-4">
+                <div className="flex flex-col items-center justify-center min-h-screen px-4 py-8">
                     <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-5">
-                        <div className="w-12 h-12 mx-auto rounded-full border-4 border-emerald-600 border-t-transparent animate-spin" />
-                        <h2 className="text-xl font-bold text-white">{waitingMessage}</h2>
-                        <p className="text-sm text-slate-400">
-                            You will join automatically once the host admits you.
-                        </p>
+                        <div className="space-y-1">
+                            <p className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
+                                Waiting room
+                            </p>
+                            <h1 className="text-xl font-bold text-white truncate">
+                                {initialPreview?.title || "LoopTalk meeting"}
+                            </h1>
+                        </div>
+
+                        <div className="relative rounded-xl overflow-hidden bg-slate-800 border border-slate-700 aspect-video">
+                            <video
+                                ref={waitingVideoRef}
+                                autoPlay
+                                muted
+                                playsInline
+                                className="w-full h-full object-cover scale-x-[-1]"
+                            />
+                            <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-full bg-slate-900/90 border border-slate-700">
+                                <span className="text-xs text-white font-medium">{username}</span>
+                            </div>
+                        </div>
+
+                        <div className="flex items-center justify-center gap-2.5">
+                            <div className="w-4 h-4 rounded-full border-2 border-emerald-500 border-t-transparent animate-spin shrink-0" />
+                            <p className="text-sm font-medium text-slate-200">{waitingMessage}</p>
+                        </div>
+
                         <button
                             type="button"
-                            onClick={handleEndCall}
-                            className="px-6 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-semibold text-white transition cursor-pointer"
+                            onClick={handleLeaveWaitingRoom}
+                            className="w-full px-6 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-semibold text-white transition cursor-pointer"
                         >
                             Leave
                         </button>
@@ -1057,7 +1258,80 @@ let connect = () => {
                                     <X className="w-5 h-5" />
                                 </button>
                             </div>
-                            <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                                {isPrivileged && waitingList.length > 0 && (
+                                    <div className="space-y-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <p className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+                                                Waiting ({waitingList.length})
+                                            </p>
+                                            <button
+                                                type="button"
+                                                onClick={handleAdmitAllWaiting}
+                                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white transition cursor-pointer"
+                                            >
+                                                Admit all
+                                            </button>
+                                        </div>
+                                        {waitingList.map((entry) => (
+                                            <div
+                                                key={entry.socketId}
+                                                className="p-3 rounded-xl bg-slate-800/80 border border-amber-500/30 space-y-2.5"
+                                            >
+                                                <div className="flex items-center gap-2.5 min-w-0">
+                                                    {entry.avatar ? (
+                                                        <img
+                                                            src={entry.avatar}
+                                                            alt={entry.displayName}
+                                                            className="w-9 h-9 rounded-full object-cover border border-slate-700 shrink-0"
+                                                        />
+                                                    ) : (
+                                                        <div className="w-9 h-9 rounded-full bg-slate-700 border border-slate-600 flex items-center justify-center text-xs font-semibold text-white shrink-0">
+                                                            {initialsOf(entry.displayName)}
+                                                        </div>
+                                                    )}
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="flex items-center gap-1.5">
+                                                            <span className="text-sm font-medium text-white truncate">
+                                                                {entry.displayName}
+                                                            </span>
+                                                            <span
+                                                                className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase border ${
+                                                                    entry.isGuest
+                                                                        ? "bg-slate-700/80 text-slate-200 border-slate-600"
+                                                                        : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                                                }`}
+                                                            >
+                                                                {entry.isGuest ? "Guest" : "Registered"}
+                                                            </span>
+                                                        </div>
+                                                        <p className="text-xs text-slate-400 mt-0.5">
+                                                            Waiting {formatWaitDuration(entry.joinedAt, waitingNow)}
+                                                        </p>
+                                                    </div>
+                                                </div>
+                                                <div className="flex items-center gap-2">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleAdmitWaiting(entry.socketId)}
+                                                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white transition cursor-pointer"
+                                                    >
+                                                        Admit
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleDenyWaiting(entry.socketId)}
+                                                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-red-600 text-xs font-semibold text-white transition cursor-pointer"
+                                                    >
+                                                        Deny
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+
+                                <div className="space-y-2">
                                 {Object.entries(participants).map(([id, name]) => {
                                     const role =
                                         id === socketIdRef.current ? myRole : participantRoles[id];
@@ -1097,6 +1371,7 @@ let connect = () => {
                                         </div>
                                     );
                                 })}
+                                </div>
                             </div>
                         </div>
                     )}
@@ -1213,6 +1488,14 @@ let connect = () => {
                                     <span className="absolute -top-1 -right-1 min-w-5 h-5 px-1 bg-slate-700 border border-slate-600 rounded-full flex items-center justify-center text-[11px] font-semibold">
                                         {Math.max(1, Object.keys(participants).length)}
                                     </span>
+                                    {isPrivileged && waitingList.length > 0 && (
+                                        <span
+                                            aria-label={`${waitingList.length} waiting`}
+                                            className="absolute -top-1 -left-1 min-w-5 h-5 px-1 bg-amber-500 text-slate-950 rounded-full flex items-center justify-center text-[11px] font-bold shadow"
+                                        >
+                                            +{waitingList.length}
+                                        </span>
+                                    )}
                                 </button>
 
                                 <button
@@ -1242,6 +1525,57 @@ let connect = () => {
                                 )}
                             </div>
                         </div>
+                    </div>
+                </div>
+            )}
+
+            {isPrivileged && waitingAlert && waitingList.length > 0 && (
+                <div
+                    role="alert"
+                    className="fixed top-4 right-4 z-[75] w-80 bg-slate-900 border border-amber-500/40 rounded-2xl p-4 shadow-2xl space-y-3"
+                >
+                    <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                            <p className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+                                Waiting room
+                            </p>
+                            <p className="text-sm font-medium text-white truncate mt-0.5">
+                                {waitingAlert.displayName} wants to join
+                            </p>
+                            {waitingList.length > 1 && (
+                                <p className="text-xs text-slate-400 mt-0.5">
+                                    +{waitingList.length - 1} more waiting
+                                </p>
+                            )}
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setWaitingAlert(null)}
+                            aria-label="Dismiss alert"
+                            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                        >
+                            <X className="w-4 h-4" />
+                        </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <button
+                            type="button"
+                            onClick={() => handleAdmitWaiting(waitingAlert.socketId)}
+                            className="flex-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white transition cursor-pointer"
+                        >
+                            Admit
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setWaitingAlert(null);
+                                setShowParticipants(true);
+                                setModal(false);
+                            }}
+                            className="flex-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white transition cursor-pointer"
+                        >
+                            View
+                        </button>
                     </div>
                 </div>
             )}

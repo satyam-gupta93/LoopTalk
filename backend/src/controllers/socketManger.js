@@ -119,6 +119,7 @@
 
 import { Server } from "socket.io";
 import { Meeting } from "../models/meetingModel.js";
+import { User } from "../models/userModel.js";
 import { MEETING_CODE_REGEX } from "../utils/meetingCode.js";
 import { verifyAccessToken } from "../utils/session.js";
 import { recordJoin, recordLeave } from "../utils/attendance.js";
@@ -159,6 +160,9 @@ const waitingRoomSockets = new Map(); // code -> Map(socketId -> { socketId, pat
 // Task 6.5 — Remember admitted participants (skip waiting room on later rejoin) and 30s reconnect grace.
 const admittedParticipants = new Map(); // code -> Set(participantKey)
 const reconnectGrace = new Map(); // `${code}:${participantKey}` -> { expiresAt, userId, guest, displayName }
+// Task 8.5 — 1-minute cooldown after being denied from a meeting's waiting room.
+const deniedWaitingCooldowns = new Map(); // `${code}:${participantKey}` -> { expiresAt, customMessage }
+const DENY_COOLDOWN_MS = 60 * 1000;
 const socketIdentity = {}; // socketId -> { participantKey, userId, guest, displayName }
 const RECONNECT_GRACE_MS = 30 * 1000;
 
@@ -213,11 +217,159 @@ const consumeReconnectGrace = (code, participantKey) => {
 const hasBeenAdmitted = (code, participantKey) =>
     Boolean(code && participantKey && admittedParticipants.get(code)?.has(participantKey));
 
-const removeFromWaitingRoom = (socketId) => {
+// Task 8.7 — Waiting requests expire after 10 minutes; a dropped connection (e.g. refresh)
+// keeps the person's queue place for a short window so they rejoin at the same position.
+const WAITING_EXPIRY_MS = 10 * 60 * 1000;
+const WAITING_PLACE_MEMORY_MS = 60 * 1000;
+const WAITING_EXPIRED_MESSAGE = "No one responded. Please try again later.";
+const waitingPlaceMemory = new Map(); // `${code}:${participantKey}` -> { joinedAt, rememberedAt }
+
+const clearWaitingTimer = (entry) => {
+    if (entry?.expiryTimer) {
+        clearTimeout(entry.expiryTimer);
+        entry.expiryTimer = null;
+    }
+};
+
+const rememberWaitingPlace = (code, entry) => {
+    const participantKey = getParticipantKey(entry.userId, entry.guest);
+    if (!participantKey) return;
+    const memKey = `${code}:${participantKey}`;
+    waitingPlaceMemory.set(memKey, { joinedAt: entry.joinedAt, rememberedAt: Date.now() });
+    setTimeout(() => {
+        const current = waitingPlaceMemory.get(memKey);
+        if (current && Date.now() - current.rememberedAt >= WAITING_PLACE_MEMORY_MS) {
+            waitingPlaceMemory.delete(memKey);
+        }
+    }, WAITING_PLACE_MEMORY_MS + 1000);
+};
+
+const consumeWaitingPlace = (code, participantKey) => {
+    if (!participantKey) return null;
+    const memKey = `${code}:${participantKey}`;
+    const remembered = waitingPlaceMemory.get(memKey);
+    waitingPlaceMemory.delete(memKey);
+    if (!remembered || Date.now() - remembered.rememberedAt > WAITING_PLACE_MEMORY_MS) return null;
+    return remembered;
+};
+
+const removeFromWaitingRoom = (socketId, { remember = false } = {}) => {
     for (const [code, entries] of waitingRoomSockets.entries()) {
-        if (entries.delete(socketId) && entries.size === 0) {
+        const entry = entries.get(socketId);
+        if (!entry) continue;
+        entries.delete(socketId);
+        clearWaitingTimer(entry);
+        if (remember) rememberWaitingPlace(code, entry);
+        if (entries.size === 0) {
             waitingRoomSockets.delete(code);
         }
+        broadcastWaitingListToPrivileged(code);
+    }
+};
+
+const expireWaitingEntry = (code, socketId, entry) => {
+    const waiting = waitingRoomSockets.get(code);
+    if (waiting?.get(socketId) !== entry) return;
+    waiting.delete(socketId);
+    entry.expiryTimer = null;
+    if (waiting.size === 0) waitingRoomSockets.delete(code);
+    ioInstance?.to(socketId).emit("waiting-room-expired", { code, message: WAITING_EXPIRED_MESSAGE });
+    broadcastWaitingListToPrivileged(code);
+};
+
+// Task 8.2 — Serialize waiting queue and notify hosts/co-hosts only.
+const serializeWaitingList = (code) => {
+    const entries = waitingRoomSockets.get(code);
+    if (!entries) return [];
+    return [...entries.values()]
+        .sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0))
+        .map((e) => ({
+            socketId: e.socketId,
+            displayName: e.displayName,
+            avatar: e.avatar || null,
+            isGuest: Boolean(e.guest),
+            joinedAt: e.joinedAt || Date.now(),
+        }));
+};
+
+const sendWaitingListToSocket = (socketId, code, { arrival = null } = {}) => {
+    const roles = participantRoles[code];
+    const allowed = Boolean(roles && isPrivilegedRole(roles[socketId]));
+    const waitingList = allowed ? serializeWaitingList(code) : [];
+    ioInstance?.to(socketId).emit("waiting-room-updated", {
+        code,
+        waitingList,
+        count: waitingList.length,
+        arrival: allowed ? arrival : null,
+    });
+};
+
+const broadcastWaitingListToPrivileged = (code, { arrival = null } = {}) => {
+    const roles = participantRoles[code];
+    if (!roles) return;
+    const waitingList = serializeWaitingList(code);
+    for (const sid of connections[code] || []) {
+        if (isPrivilegedRole(roles[sid])) {
+            ioInstance?.to(sid).emit("waiting-room-updated", {
+                code,
+                waitingList,
+                count: waitingList.length,
+                arrival,
+            });
+        }
+    }
+};
+
+// Task 8.4 / 8.6 — Admit everyone currently waiting in a meeting at once.
+const admitAllWaitingInRoom = (code) => {
+    if (!code) return 0;
+    const key = code.toLowerCase();
+    const waiting = waitingRoomSockets.get(key);
+    if (!waiting || waiting.size === 0) return 0;
+
+    const entries = [...waiting.values()];
+    waitingRoomSockets.delete(key);
+
+    if (!admittedParticipants.has(key)) {
+        admittedParticipants.set(key, new Set());
+    }
+    const admittedSet = admittedParticipants.get(key);
+
+    for (const entry of entries) {
+        clearWaitingTimer(entry);
+        const participantKey = getParticipantKey(entry.userId, entry.guest);
+        if (participantKey) admittedSet.add(participantKey);
+        ioInstance?.to(entry.socketId).emit("waiting-room-admitted", { code: key });
+    }
+
+    broadcastWaitingListToPrivileged(key);
+    return entries.length;
+};
+
+// Task 8.1 — Live host/co-host presence for people waiting in the lobby.
+const hasPrivilegedPresent = (code) => {
+    const roles = participantRoles[code];
+    if (!roles) return false;
+    return (connections[code] || []).some((sid) => isPrivilegedRole(roles[sid]));
+};
+
+const getWaitingStatusPayload = (code) => {
+    const hostPresent = hasPrivilegedPresent(code);
+    return {
+        code,
+        hostPresent,
+        message: hostPresent
+            ? "The host will let you in soon."
+            : "Waiting for the host to start this meeting.",
+    };
+};
+
+const broadcastWaitingHostPresence = (code) => {
+    const waiting = waitingRoomSockets.get(code);
+    if (!waiting || waiting.size === 0) return;
+    const payload = getWaitingStatusPayload(code);
+    for (const waitingSocketId of waiting.keys()) {
+        ioInstance?.to(waitingSocketId).emit("waiting-room-status", payload);
     }
 };
 
@@ -311,6 +463,8 @@ const broadcastRoleChange = (code, { socketId, role, notice = null, broadcastNot
             broadcastNotice: peerId !== socketId ? broadcastNotice : null,
         });
     }
+    broadcastWaitingHostPresence(key);
+    sendWaitingListToSocket(socketId, key);
 };
 
 const broadcastMeetingNotice = (code, message) => {
@@ -541,10 +695,11 @@ const assignUniqueRoomName = (roomParticipants, baseName, isGuest) => {
 
 // Task 6.3 — Cleanly remove a socket from its current meeting (and record attendance leave).
 const leaveCurrentMeeting = (socketId, defaultReason = "left") => {
-    removeFromWaitingRoom(socketId);
-
     const attendanceInfo = socketAttendance[socketId];
     const leaveReason = socketLeaveReason[socketId] || defaultReason;
+    // A dropped connection (refresh, network blip) keeps the waiting person's queue place.
+    removeFromWaitingRoom(socketId, { remember: leaveReason === "connection lost" });
+
     delete socketAttendance[socketId];
     delete socketLeaveReason[socketId];
 
@@ -604,6 +759,8 @@ const leaveCurrentMeeting = (socketId, defaultReason = "left") => {
         delete participantRoles[roomCode][socketId];
     }
 
+    broadcastWaitingHostPresence(roomCode);
+
     if (connections[roomCode].length === 0) {
         delete connections[roomCode];
         delete participants[roomCode];
@@ -632,10 +789,14 @@ const broadcastMeetingEnded = (code) => {
     }
     const waiting = waitingRoomSockets.get(key);
     if (waiting) {
-        for (const socketId of waiting.keys()) {
+        for (const [socketId, entry] of waiting.entries()) {
+            clearWaitingTimer(entry);
             ioInstance?.to(socketId).emit("meeting-ended", { code: key });
         }
         waitingRoomSockets.delete(key);
+    }
+    for (const memKey of waitingPlaceMemory.keys()) {
+        if (memKey.startsWith(`${key}:`)) waitingPlaceMemory.delete(memKey);
     }
     admittedParticipants.delete(key);
     cancelHostAbsenceTimer(key);
@@ -732,21 +893,82 @@ const connectToSocket = (server) => {
 
             // (6) Waiting room: hold participant until admitted (Feature 8).
             if (check.status === "waiting") {
+                const waitingKey = getParticipantKey(userId, guest);
+                if (waitingKey) {
+                    const cooldownKey = `${joinCode}:${waitingKey}`;
+                    const cooldown = deniedWaitingCooldowns.get(cooldownKey);
+                    if (cooldown && cooldown.expiresAt > Date.now()) {
+                        const retryAfterMs = cooldown.expiresAt - Date.now();
+                        const payload = {
+                            code: "WAITING_ROOM_DENIED",
+                            message: "The host didn't let you in",
+                            customMessage: cooldown.customMessage || "",
+                            retryAfterMs,
+                        };
+                        safeAck(callback, { ok: false, ...payload });
+                        io.to(socket.id).emit("join-rejected", payload);
+                        socket.disconnect(true);
+                        return;
+                    }
+                    deniedWaitingCooldowns.delete(cooldownKey);
+                }
+
+                let avatar = null;
+                if (userId) {
+                    try {
+                        const userDoc = await User.findById(userId).select("avatar").lean();
+                        avatar = userDoc?.avatar || null;
+                    } catch {
+                        // Non-critical; initials fallback is shown on the client.
+                    }
+                }
+                if (!socket.connected) return;
+
+                // Task 8.7 — A refresh within the memory window keeps the original queue place and deadline.
+                const remembered = consumeWaitingPlace(joinCode, waitingKey);
+                const joinedAt = remembered ? remembered.joinedAt : Date.now();
+                const remainingMs = joinedAt + WAITING_EXPIRY_MS - Date.now();
+                if (remainingMs <= 0) {
+                    io.to(socket.id).emit("waiting-room-expired", {
+                        code: joinCode,
+                        message: WAITING_EXPIRED_MESSAGE,
+                    });
+                    safeAck(callback, { ok: false, code: "WAITING_ROOM_EXPIRED", message: WAITING_EXPIRED_MESSAGE });
+                    return;
+                }
+
                 if (!waitingRoomSockets.has(joinCode)) {
                     waitingRoomSockets.set(joinCode, new Map());
                 }
-                waitingRoomSockets.get(joinCode).set(socket.id, {
+                const waitingEntry = {
                     socketId: socket.id,
                     path: joinCode,
                     displayName,
+                    avatar,
                     userId,
                     guest,
+                    joinedAt,
+                    expiryTimer: null,
+                };
+                waitingEntry.expiryTimer = setTimeout(
+                    () => expireWaitingEntry(joinCode, socket.id, waitingEntry),
+                    remainingMs
+                );
+                waitingRoomSockets.get(joinCode).set(socket.id, waitingEntry);
+                const waitingPayload = getWaitingStatusPayload(joinCode);
+                io.to(socket.id).emit("waiting-room", waitingPayload);
+                safeAck(callback, { ok: true, status: "waiting", ...waitingPayload });
+                broadcastWaitingListToPrivileged(joinCode, {
+                    arrival: remembered
+                        ? null
+                        : {
+                            socketId: waitingEntry.socketId,
+                            displayName: waitingEntry.displayName,
+                            avatar: waitingEntry.avatar,
+                            isGuest: Boolean(waitingEntry.guest),
+                            joinedAt: waitingEntry.joinedAt,
+                        },
                 });
-                io.to(socket.id).emit("waiting-room", {
-                    code: joinCode,
-                    message: "Waiting for the host to let you in...",
-                });
-                safeAck(callback, { ok: true, status: "waiting" });
                 return;
             }
 
@@ -832,6 +1054,10 @@ const connectToSocket = (server) => {
             if (check.role === ROLES.HOST) {
                 cancelHostAbsenceTimer(roomKey);
                 hostHandoverPending.delete(roomKey);
+            }
+            if (isPrivilegedRole(check.role)) {
+                broadcastWaitingHostPresence(roomKey);
+                sendWaitingListToSocket(socket.id, roomKey);
             }
             if (restoredFrom) {
                 broadcastRoleChange(roomKey, {
@@ -1242,6 +1468,137 @@ const connectToSocket = (server) => {
             return safeAck(ack, { ok: true, right });
         })
 
+        socket.on("leave-waiting-room", () => {
+            removeFromWaitingRoom(socket.id);
+        })
+
+        // Task 8.2 / 8.4 — Host or co-host admits a waiting person into the meeting.
+        socket.on("admit-waiting", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MANAGE_WAITING_ROOM, { targetSocketId, ack })) {
+                return;
+            }
+
+            const waiting = waitingRoomSockets.get(roomCode);
+            const entry = targetSocketId ? waiting?.get(targetSocketId) : null;
+            if (!entry) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "ALREADY_HANDLED",
+                    message: "Already handled",
+                });
+            }
+
+            waiting.delete(targetSocketId);
+            clearWaitingTimer(entry);
+            if (waiting.size === 0) waitingRoomSockets.delete(roomCode);
+
+            const participantKey = getParticipantKey(entry.userId, entry.guest);
+            if (participantKey) {
+                if (!admittedParticipants.has(roomCode)) {
+                    admittedParticipants.set(roomCode, new Set());
+                }
+                admittedParticipants.get(roomCode).add(participantKey);
+            }
+
+            io.to(targetSocketId).emit("waiting-room-admitted", { code: roomCode });
+            broadcastWaitingListToPrivileged(roomCode);
+            return safeAck(ack, { ok: true, targetSocketId });
+        })
+
+        // Task 8.4 — Host or co-host admits everyone currently in the waiting room at once.
+        socket.on("admit-all-waiting", (ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MANAGE_WAITING_ROOM, { ack })) {
+                return;
+            }
+
+            const count = admitAllWaitingInRoom(roomCode);
+            if (count === 0) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "ALREADY_HANDLED",
+                    message: "Already handled",
+                });
+            }
+            return safeAck(ack, { ok: true, count });
+        })
+
+        // Task 8.3 / 8.5 — Host or co-host denies a waiting person.
+        socket.on("deny-waiting", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+            const customMessage = typeof payload?.message === "string" ? payload.message.trim().slice(0, 200) : "";
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MANAGE_WAITING_ROOM, { targetSocketId, ack })) {
+                return;
+            }
+
+            const waiting = waitingRoomSockets.get(roomCode);
+            const entry = targetSocketId ? waiting?.get(targetSocketId) : null;
+            if (!entry) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "ALREADY_HANDLED",
+                    message: "Already handled",
+                });
+            }
+
+            waiting.delete(targetSocketId);
+            clearWaitingTimer(entry);
+            if (waiting.size === 0) waitingRoomSockets.delete(roomCode);
+
+            const deniedKey = getParticipantKey(entry.userId, entry.guest);
+            if (deniedKey) {
+                const cooldownKey = `${roomCode}:${deniedKey}`;
+                deniedWaitingCooldowns.set(cooldownKey, {
+                    expiresAt: Date.now() + DENY_COOLDOWN_MS,
+                    customMessage,
+                });
+                setTimeout(() => {
+                    const current = deniedWaitingCooldowns.get(cooldownKey);
+                    if (current && current.expiresAt <= Date.now()) {
+                        deniedWaitingCooldowns.delete(cooldownKey);
+                    }
+                }, DENY_COOLDOWN_MS + 1000);
+            }
+
+            io.to(targetSocketId).emit("waiting-room-denied", {
+                code: roomCode,
+                title: "The host didn't let you in",
+                message: customMessage || "",
+                retryAfterMs: DENY_COOLDOWN_MS,
+            });
+            broadcastWaitingListToPrivileged(roomCode);
+            return safeAck(ack, { ok: true, targetSocketId });
+        })
+
         socket.on("leave-call", () => {
             socketLeaveReason[socket.id] = "left";
         })
@@ -1277,5 +1634,6 @@ export {
     broadcastMeetingEnded,
     broadcastMeetingSettings,
     broadcastRoleChange,
+    admitAllWaitingInRoom,
 };
 export default connectToSocket;

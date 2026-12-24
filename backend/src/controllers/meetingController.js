@@ -12,6 +12,7 @@ import {
   cancelEmptyRoomTimer,
   broadcastMeetingEnded,
   broadcastMeetingSettings,
+  admitAllWaitingInRoom,
 } from "./socketManger.js";
 
 const SETTING_KEYS = [
@@ -527,6 +528,10 @@ export const updateMeetingSettings = async (req, res) => {
 
     if (notices.length > 0) {
       broadcastMeetingSettings(meeting.code, { settings, hasPassword, notices });
+      // Task 8.6 — Turning the waiting room off mid-meeting immediately admits everyone currently waiting.
+      if (current.waitingRoom === true && settings.waitingRoom === false) {
+        admitAllWaitingInRoom(meeting.code);
+      }
     }
 
     return res.status(httpStatus.OK).json({
