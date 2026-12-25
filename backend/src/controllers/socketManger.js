@@ -134,6 +134,11 @@ import {
     assertParticipantRight,
 } from "../utils/permissions.js";
 import { recordHostAction } from "../utils/hostActionLog.js";
+import {
+    clearRoomState,
+    clearSocketFromRoomState,
+    getRoomStateSnapshot,
+} from "../utils/roomState.js";
 import jwt from "jsonwebtoken";
 
 let connections = {};
@@ -796,6 +801,14 @@ const leaveCurrentMeeting = (socketId, defaultReason = "left") => {
         delete participantAvatars[roomCode][socketId];
     }
 
+    // Task P.2 — Clear departed socket from live room state and notify remaining peers.
+    const roomStateCleanup = clearSocketFromRoomState(roomCode, socketId);
+    if (roomStateCleanup.changed && connections[roomCode]?.length > 0) {
+        for (const peerId of connections[roomCode]) {
+            ioInstance?.to(peerId).emit("room-state", roomStateCleanup.snapshot);
+        }
+    }
+
     broadcastWaitingHostPresence(roomCode);
 
     if (connections[roomCode].length === 0) {
@@ -826,8 +839,10 @@ const broadcastMeetingEnded = (code) => {
             delete participantRoles[roomKey];
             delete participantMediaStatus[roomKey];
             delete participantAvatars[roomKey];
+            clearRoomState(roomKey);
         }
     }
+    clearRoomState(key);
     const waiting = waitingRoomSockets.get(key);
     if (waiting) {
         for (const [socketId, entry] of waiting.entries()) {
@@ -1138,6 +1153,9 @@ const connectToSocket = (server) => {
             if (Array.isArray(messages[roomKey]) && messages[roomKey].length > 0) {
                 io.to(socket.id).emit("chat-history", messages[roomKey].slice(-MAX_CHAT_HISTORY));
             }
+
+            // Task P.2 — Send the live room state snapshot on join and on reconnect.
+            io.to(socket.id).emit("room-state", getRoomStateSnapshot(roomKey));
 
             if (check.role === ROLES.HOST) {
                 cancelHostAbsenceTimer(roomKey);
