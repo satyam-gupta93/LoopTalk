@@ -91,26 +91,25 @@ export default function ChatPanel({
     const overLimit = trimmedLength > MAX_CHAT_LENGTH;
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md h-[600px] flex flex-col">
-                <div className="flex items-center justify-between p-4 border-b border-slate-800">
-                    <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                        <MessageSquare className="w-5 h-5 text-emerald-500" />
-                        Chat
+        <div className="fixed right-4 top-14 bottom-[4.25rem] sm:bottom-[5rem] w-96 max-w-[calc(100vw-2rem)] bg-[#1f1f1f] border border-white/10 rounded-2xl shadow-2xl flex flex-col z-50">
+                <div className="flex items-center justify-between px-5 py-4">
+                    <h2 className="text-lg font-medium text-[#e3e3e3]">
+                        In-call messages
                     </h2>
                     <div className="flex items-center gap-2">
                         <button
                             type="button"
                             onClick={onToggleSystemMessages}
-                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-300 transition cursor-pointer"
+                            className="px-2.5 py-1 rounded-full bg-[#282a2c] hover:bg-[#333537] text-[11px] font-medium text-[#c4c7c5] transition cursor-pointer"
                         >
                             {showSystemMessages ? "Hide system" : "Show system"}
                         </button>
                         <button
                             onClick={onClose}
-                            className="p-2 hover:bg-slate-800 rounded-lg transition"
+                            aria-label="Close chat"
+                            className="p-2 hover:bg-[#333537] rounded-full transition cursor-pointer"
                         >
-                            <X className="w-5 h-5 text-slate-400" />
+                            <X className="w-5 h-5 text-[#c4c7c5]" />
                         </button>
                     </div>
                 </div>
@@ -125,9 +124,9 @@ export default function ChatPanel({
                             visibleMessages.map((item, index) =>
                                 item.isSystem ? (
                                     <div key={`sys-${index}`} className="flex justify-center">
-                                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-800/70 border border-slate-700/70 text-[11px] text-slate-400">
+                                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#282a2c] text-[11px] text-[#9aa0a6]">
                                             <span>{item.data}</span>
-                                            <span className="text-[10px] text-slate-500">
+                                            <span className="text-[10px] text-[#8e918f]">
                                                 {formatChatTime(item.sentAt)}
                                             </span>
                                         </span>
@@ -152,27 +151,27 @@ export default function ChatPanel({
                         <button
                             type="button"
                             onClick={onScrollToBottom}
-                            className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-lg transition cursor-pointer"
+                            className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-[#a8c7fa] hover:bg-[#8ab4f8] text-[#062e6f] text-xs font-semibold shadow-lg transition cursor-pointer"
                         >
                             New messages
                         </button>
                     )}
                 </div>
 
-                <div className="p-4 border-t border-slate-800 space-y-2">
+                <div className="px-4 pb-4 pt-2 space-y-1.5">
                     {chatError && (
-                        <p role="alert" className="text-xs text-red-400">
+                        <p role="alert" className="text-xs text-red-400 px-2">
                             {chatError}
                         </p>
                     )}
-                    <div className="flex gap-2">
+                    <div className="flex items-center gap-2 rounded-full bg-[#282a2c] border border-white/10 pl-4 pr-1.5 py-1.5 focus-within:border-[#a8c7fa]/60 transition">
                         <input
                             type="text"
                             value={message}
                             onChange={(e) => onMessageChange(e.target.value)}
-                            placeholder={canChat ? "Type your message..." : "The host has disabled chat."}
+                            placeholder={canChat ? "Send a message" : "The host has disabled chat."}
                             disabled={!canChat || sendingChat}
-                            className="flex-1 px-4 py-3 bg-slate-800 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-transparent transition disabled:opacity-60 disabled:cursor-not-allowed"
+                            className="flex-1 bg-transparent text-sm text-[#e3e3e3] placeholder-[#9aa0a6] focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed"
                             onKeyDown={(e) => e.key === "Enter" && onSend()}
                         />
                         <button
@@ -180,14 +179,14 @@ export default function ChatPanel({
                             onClick={onSend}
                             disabled={!canChat || sendingChat || !trimmedLength || overLimit}
                             aria-label="Send message"
-                            className="px-4 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                            className="p-2 rounded-full text-[#a8c7fa] hover:bg-[#333537] transition disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                         >
-                            <Send className="w-5 h-5" />
+                            <Send className="w-4 h-4" />
                         </button>
                     </div>
-                    {canChat && (
-                        <div className="flex items-center justify-between text-[11px]">
-                            <span className={overLimit ? "text-red-400" : "text-slate-500"}>
+                    {canChat && trimmedLength > 0 && (
+                        <div className="flex items-center justify-between text-[11px] px-2">
+                            <span className={overLimit ? "text-red-400" : "text-[#9aa0a6]"}>
                                 {overLimit ? `Over limit by ${trimmedLength - MAX_CHAT_LENGTH}` : ""}
                             </span>
                             <span
@@ -196,7 +195,7 @@ export default function ChatPanel({
                                         ? "text-red-400 font-semibold"
                                         : trimmedLength >= 900
                                             ? "text-amber-400 font-medium"
-                                            : "text-slate-400"
+                                            : "text-[#9aa0a6]"
                                 }
                             >
                                 {trimmedLength} / {MAX_CHAT_LENGTH}
@@ -204,7 +203,6 @@ export default function ChatPanel({
                         </div>
                     )}
                 </div>
-            </div>
         </div>
     );
 }

@@ -1,17 +1,19 @@
 import React, { useState } from "react";
-import { Video, VideoOff, Mic, MicOff, MonitorUp, MoreVertical, X } from "lucide-react";
-import RoleBadge from "../RoleBadge";
-import { formatWaitDuration, initialsOf } from "../../utils/meetingFormat";
+import { ChevronDown, Lock, Mic, MicOff, MoreVertical, Search, Unlock, UserPlus, X } from "lucide-react";
+import { formatWaitDuration, initialsOf, tileTintOf } from "../../utils/meetingFormat";
 
 const Avatar = ({ src, name, sizeClass }) =>
     src ? (
         <img
             src={src}
             alt={name}
-            className={`${sizeClass} rounded-full object-cover border border-slate-700 shrink-0`}
+            className={`${sizeClass} rounded-full object-cover border border-white/10 shrink-0`}
         />
     ) : (
-        <div className={`${sizeClass} rounded-full bg-slate-700 border border-slate-600 flex items-center justify-center text-xs font-semibold text-white shrink-0`}>
+        <div
+            className={`${sizeClass} rounded-full flex items-center justify-center text-sm font-medium text-white shrink-0`}
+            style={{ backgroundColor: tileTintOf(name).avatar }}
+        >
             {initialsOf(name)}
         </div>
     );
@@ -21,25 +23,32 @@ const MenuItem = ({ onClick, tone = "default", children }) => (
         type="button"
         role="menuitem"
         onClick={onClick}
-        className={`w-full text-left px-3 py-2 text-xs font-medium hover:bg-slate-800 transition cursor-pointer ${
-            tone === "danger" ? "text-red-400" : tone === "accent" ? "text-emerald-400" : "text-slate-100"
+        className={`w-full text-left px-3 py-2 text-xs font-medium hover:bg-[#333537] transition cursor-pointer ${
+            tone === "danger" ? "text-red-400" : tone === "accent" ? "text-[#a8c7fa]" : "text-[#e3e3e3]"
         }`}
     >
         {children}
     </button>
 );
 
+const PARTICIPANT_PERMISSION_TOGGLES = [
+    { key: "allowChat", label: "Send chat messages" },
+    { key: "allowScreenShare", label: "Share their screen" },
+    { key: "allowSelfUnmute", label: "Unmute themselves" },
+    { key: "allowSelfRename", label: "Rename themselves" },
+];
+
 function WaitingGroup({ entries, waitingNow, onAdmit, onAdmitAll, onDeny }) {
     return (
         <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+            <div className="flex items-center justify-between gap-2 px-1">
+                <p className="text-sm font-medium text-[#e3e3e3]">
                     Waiting ({entries.length})
                 </p>
                 <button
                     type="button"
                     onClick={onAdmitAll}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white transition cursor-pointer"
+                    className="px-3 py-1.5 rounded-full bg-[#a8c7fa] hover:bg-[#8ab4f8] text-xs font-semibold text-[#062e6f] transition cursor-pointer"
                 >
                     Admit all
                 </button>
@@ -47,7 +56,7 @@ function WaitingGroup({ entries, waitingNow, onAdmit, onAdmitAll, onDeny }) {
             {entries.map((entry) => (
                 <div
                     key={entry.socketId}
-                    className="p-3 rounded-xl bg-slate-800/80 border border-amber-500/30 space-y-2.5"
+                    className="p-3 rounded-xl bg-[#282a2c] border border-amber-500/30 space-y-2.5"
                 >
                     <div className="flex items-center gap-2.5 min-w-0">
                         <Avatar src={entry.avatar} name={entry.displayName} sizeClass="w-9 h-9" />
@@ -59,14 +68,14 @@ function WaitingGroup({ entries, waitingNow, onAdmit, onAdmitAll, onDeny }) {
                                 <span
                                     className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase border ${
                                         entry.isGuest
-                                            ? "bg-slate-700/80 text-slate-200 border-slate-600"
-                                            : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                            ? "bg-[#444746] text-[#e3e3e3] border-transparent"
+                                            : "bg-[#a8c7fa]/15 text-[#a8c7fa] border-transparent"
                                     }`}
                                 >
                                     {entry.isGuest ? "Guest" : "Registered"}
                                 </span>
                             </div>
-                            <p className="text-xs text-slate-400 mt-0.5">
+                            <p className="text-xs text-[#9aa0a6] mt-0.5">
                                 Waiting {formatWaitDuration(entry.joinedAt, waitingNow)}
                             </p>
                         </div>
@@ -75,14 +84,14 @@ function WaitingGroup({ entries, waitingNow, onAdmit, onAdmitAll, onDeny }) {
                         <button
                             type="button"
                             onClick={() => onAdmit(entry.socketId)}
-                            className="flex-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white transition cursor-pointer"
+                            className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#a8c7fa] hover:bg-[#8ab4f8] text-xs font-semibold text-[#062e6f] transition cursor-pointer"
                         >
                             Admit
                         </button>
                         <button
                             type="button"
                             onClick={() => onDeny(entry.socketId)}
-                            className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-red-600 text-xs font-semibold text-white transition cursor-pointer"
+                            className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#444746] hover:bg-[#ea4335] text-xs font-semibold text-white transition cursor-pointer"
                         >
                             Deny
                         </button>
@@ -109,13 +118,21 @@ export default function ParticipantPanel({
     search,
     onSearchChange,
     onClose,
+    spotlightSocketId = null,
     onOpenMuteAll,
+    onCopyInvite,
+    meetingSettings,
+    savingSettingKey,
+    onToggleSetting,
     onAdmitWaiting,
     onAdmitAllWaiting,
     onDenyWaiting,
     actions,
 }) {
     const [openActionMenuId, setOpenActionMenuId] = useState(null);
+    const [hostControlsOpen, setHostControlsOpen] = useState(false);
+    const [contributorsOpen, setContributorsOpen] = useState(true);
+    const meetingLocked = Boolean(meetingSettings?.isLocked);
 
     const searchQuery = search.trim().toLowerCase();
     const matchesSearch = (name) => !searchQuery || String(name || "").toLowerCase().includes(searchQuery);
@@ -133,6 +150,8 @@ export default function ParticipantPanel({
         .filter((e) => e.role === "host" || e.role === "cohost")
         .sort((a, b) => (a.role === "host" ? -1 : b.role === "host" ? 1 : 0));
     const memberEntries = allEntries.filter((e) => e.role !== "host" && e.role !== "cohost");
+    // Meet shows one "Contributors" list with the host first, not separate Hosts/Participants groups.
+    const sortedEntries = [...hostEntries, ...memberEntries];
 
     const runAction = (action, id, ...args) => {
         setOpenActionMenuId(null);
@@ -149,37 +168,28 @@ export default function ParticipantPanel({
         return (
             <div
                 key={id}
-                className="relative flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-slate-800/70 border border-slate-800"
+                className="relative flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg hover:bg-white/5 transition"
             >
-                <div className="flex items-center gap-2.5 min-w-0">
-                    <Avatar src={entryAvatar} name={name} sizeClass="w-8 h-8" />
-                    <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-sm text-white font-medium truncate">
+                <div className="flex items-center gap-3 min-w-0">
+                    <Avatar src={entryAvatar} name={name} sizeClass="w-10 h-10" />
+                    <div className="min-w-0">
+                        <span className="block text-sm text-[#e3e3e3] font-medium truncate">
                             {name}
-                            {isSelf && (
-                                <span className="text-xs font-normal text-slate-400"> (You)</span>
-                            )}
+                            {isSelf ? " (You)" : ""}
                         </span>
-                        <RoleBadge role={role} isGuest={entryIsGuest} />
+                        {(role === "host" || role === "cohost") && (
+                            <span className="block text-xs text-[#9aa0a6] truncate">
+                                {role === "host" ? "Meeting host" : "Co-host"}
+                            </span>
+                        )}
                     </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                    {entryStatus?.screenSharing && (
-                        <span title="Sharing screen" className="text-emerald-400">
-                            <MonitorUp className="w-3.5 h-3.5" />
-                        </span>
-                    )}
+                <div className="flex items-center gap-1 shrink-0">
                     <span
                         title={entryStatus?.micOn ? "Microphone on" : "Muted"}
-                        className={entryStatus?.micOn ? "text-slate-300" : "text-red-400"}
+                        className="text-[#c4c7c5] flex items-center"
                     >
-                        {entryStatus?.micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-                    </span>
-                    <span
-                        title={entryStatus?.cameraOn ? "Camera on" : "Camera off"}
-                        className={entryStatus?.cameraOn ? "text-slate-300" : "text-slate-500"}
-                    >
-                        {entryStatus?.cameraOn ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
+                        {entryStatus?.micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
                     </span>
                     {canManage && (
                         <div className="relative shrink-0">
@@ -187,23 +197,37 @@ export default function ParticipantPanel({
                                 type="button"
                                 aria-label={`Actions for ${name}`}
                                 onClick={() => setOpenActionMenuId((cur) => (cur === id ? null : id))}
-                                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-700 transition cursor-pointer"
+                                className="p-1.5 rounded-full text-[#c4c7c5] hover:text-white hover:bg-[#333537] transition cursor-pointer"
                             >
                                 <MoreVertical className="w-4 h-4" />
                             </button>
                             {openActionMenuId === id && (
                                 <div
                                     role="menu"
-                                    className="absolute right-0 top-full mt-1 w-48 py-1.5 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl z-50"
+                                    className="absolute right-0 top-full mt-1 w-48 py-1.5 rounded-xl bg-[#1f1f1f] border border-[#333537] shadow-2xl z-50"
                                 >
                                     <MenuItem onClick={() => runAction(actions.onMute, id)}>Mute</MenuItem>
                                     <MenuItem onClick={() => runAction(actions.onAskToUnmute, id)}>Ask to unmute</MenuItem>
                                     <MenuItem onClick={() => runAction(actions.onStopVideo, id)}>Stop video</MenuItem>
+                                    {entryStatus?.screenSharing && (
+                                        <MenuItem tone="danger" onClick={() => runAction(actions.onStopScreenShare, id)}>
+                                            Stop screen share
+                                        </MenuItem>
+                                    )}
                                     <MenuItem onClick={() => runAction(actions.onAskToStartVideo, id)}>Ask to start video</MenuItem>
+                                    {spotlightSocketId === id ? (
+                                        <MenuItem tone="accent" onClick={() => runAction(actions.onRemoveSpotlight)}>
+                                            Remove spotlight
+                                        </MenuItem>
+                                    ) : (
+                                        <MenuItem tone="accent" onClick={() => runAction(actions.onSetSpotlight, id)}>
+                                            Spotlight for everyone
+                                        </MenuItem>
+                                    )}
                                     <MenuItem onClick={() => runAction(actions.onRename, id)}>Rename</MenuItem>
                                     {isHost && role !== "host" && (
                                         <>
-                                            <div className="my-1 border-t border-slate-800" />
+                                            <div className="my-1 border-t border-[#333537]" />
                                             <MenuItem onClick={() => runAction(actions.onToggleCoHost, id, role !== "cohost")}>
                                                 {role === "cohost" ? "Remove co-host" : "Make co-host"}
                                             </MenuItem>
@@ -216,7 +240,7 @@ export default function ParticipantPanel({
                                     )}
                                     {role !== "host" && (
                                         <>
-                                            <div className="my-1 border-t border-slate-800" />
+                                            <div className="my-1 border-t border-[#333537]" />
                                             <MenuItem tone="danger" onClick={() => runAction(actions.onRemove, id)}>Remove</MenuItem>
                                             <MenuItem tone="danger" onClick={() => runAction(actions.onBan, id)}>Ban</MenuItem>
                                         </>
@@ -231,52 +255,129 @@ export default function ParticipantPanel({
     };
 
     return (
-        <div className="fixed right-4 top-4 bottom-24 w-96 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl flex flex-col z-50">
-            <div className="flex items-center justify-between gap-2 p-4 border-b border-slate-800">
-                <h2 className="text-lg font-semibold text-white">
-                    Participants ({Math.max(1, Object.keys(participants).length)})
+        <div className="fixed right-4 top-14 bottom-[4.25rem] sm:bottom-[5rem] w-96 max-w-[calc(100vw-2rem)] bg-[#1f1f1f] border border-white/10 rounded-2xl shadow-2xl flex flex-col z-50">
+            <div className="flex items-center justify-between gap-2 px-5 py-4">
+                <h2 className="text-lg font-medium text-[#e3e3e3]">
+                    People
                 </h2>
                 <div className="flex items-center gap-2">
-                    {isPrivileged && (
-                        <button
-                            type="button"
-                            onClick={onOpenMuteAll}
-                            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white transition cursor-pointer"
-                        >
-                            Mute all
-                        </button>
-                    )}
                     <button
                         onClick={onClose}
-                        className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                        aria-label="Close people panel"
+                        className="p-2 rounded-full text-[#c4c7c5] hover:text-white hover:bg-[#333537] transition cursor-pointer"
                     >
                         <X className="w-5 h-5" />
                     </button>
                 </div>
             </div>
-            <div className="px-4 pt-3 pb-2 border-b border-slate-800/80">
-                <div className="relative">
+            <div className="px-4 pb-3">
+                <div className="relative flex items-center">
+                    <Search className="w-4 h-4 text-[#9aa0a6] absolute left-3.5 pointer-events-none" />
                     <input
                         type="text"
                         value={search}
                         onChange={(e) => onSearchChange(e.target.value)}
-                        placeholder="Search participants..."
-                        aria-label="Search participants"
-                        className="w-full px-3 py-2 pr-8 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                        placeholder="Search for people"
+                        aria-label="Search for people"
+                        className="w-full pl-10 pr-8 py-2.5 rounded-full bg-[#131314] border border-white/10 text-sm text-[#e3e3e3] placeholder-[#9aa0a6] focus:outline-none focus:border-[#a8c7fa]/60 transition"
                     />
                     {search && (
                         <button
                             type="button"
                             aria-label="Clear search"
                             onClick={() => onSearchChange("")}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                            className="absolute right-3 top-1/2 -translate-y-1/2 text-[#9aa0a6] hover:text-white cursor-pointer"
                         >
                             <X className="w-3.5 h-3.5" />
                         </button>
                     )}
                 </div>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+            <div className="px-4 pb-3 space-y-2.5">
+                {onCopyInvite && (
+                    <button
+                        type="button"
+                        onClick={onCopyInvite}
+                        className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg bg-[#1a73e8] hover:bg-[#185abc] text-sm font-medium text-white transition cursor-pointer"
+                    >
+                        <UserPlus className="w-4 h-4" />
+                        Add people
+                    </button>
+                )}
+                {isPrivileged && (
+                    <>
+                        <button
+                            type="button"
+                            onClick={() => setHostControlsOpen((prev) => !prev)}
+                            aria-expanded={hostControlsOpen}
+                            className="relative w-full flex items-center justify-center gap-2 py-2.5 rounded-lg border border-[#444746] hover:bg-[#282a2c] text-sm font-medium text-[#e3e3e3] transition cursor-pointer"
+                        >
+                            <Lock className="w-4 h-4 text-[#c4c7c5]" />
+                            Host controls
+                            <ChevronDown
+                                className={`w-4 h-4 text-[#c4c7c5] absolute right-3 transition-transform ${
+                                    hostControlsOpen ? "rotate-180" : ""
+                                }`}
+                            />
+                        </button>
+                        {hostControlsOpen && (
+                            <div className="rounded-xl bg-[#282a2c] p-2 space-y-0.5">
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    disabled={Boolean(savingSettingKey)}
+                                    onClick={() => onToggleSetting?.("isLocked")}
+                                    className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-[#e3e3e3] hover:bg-[#333537] transition cursor-pointer disabled:opacity-50"
+                                >
+                                    {meetingLocked
+                                        ? <Unlock className="w-4 h-4 text-amber-400" />
+                                        : <Lock className="w-4 h-4 text-[#c4c7c5]" />}
+                                    {meetingLocked ? "Unlock meeting" : "Lock meeting"}
+                                </button>
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => onOpenMuteAll?.()}
+                                    className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-[#e3e3e3] hover:bg-[#333537] transition cursor-pointer"
+                                >
+                                    <MicOff className="w-4 h-4 text-[#c4c7c5]" />
+                                    Mute all
+                                </button>
+                                <div className="my-2 border-t border-white/10" />
+                                <p className="px-3 pb-1 text-xs font-medium text-[#9aa0a6]">Let participants</p>
+                                {PARTICIPANT_PERMISSION_TOGGLES.map(({ key, label }) => {
+                                    const enabled = meetingSettings?.[key] !== false;
+                                    return (
+                                        <button
+                                            key={key}
+                                            type="button"
+                                            role="menuitemcheckbox"
+                                            aria-checked={enabled}
+                                            disabled={Boolean(savingSettingKey)}
+                                            onClick={() => onToggleSetting?.(key)}
+                                            className="w-full flex items-center justify-between gap-3 px-3 py-2 text-sm text-[#e3e3e3] hover:bg-[#333537] rounded-lg transition cursor-pointer disabled:opacity-50"
+                                        >
+                                            <span>{label}</span>
+                                            <span
+                                                className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition ${
+                                                    enabled ? "bg-[#a8c7fa]" : "bg-[#444746]"
+                                                }`}
+                                            >
+                                                <span
+                                                    className={`absolute top-0.5 h-4 w-4 rounded-full transition ${
+                                                        enabled ? "left-4 bg-[#062e6f]" : "left-0.5 bg-white"
+                                                    }`}
+                                                />
+                                            </span>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </>
+                )}
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4 space-y-4">
                 {isPrivileged && filteredWaiting.length > 0 && (
                     <WaitingGroup
                         entries={filteredWaiting}
@@ -287,34 +388,43 @@ export default function ParticipantPanel({
                     />
                 )}
 
-                {searchQuery && hostEntries.length === 0 && memberEntries.length === 0 ? (
-                    <p className="text-xs text-slate-400 text-center py-6">
-                        No participants match &ldquo;{search.trim()}&rdquo;.
-                    </p>
-                ) : (
-                    <>
-                        {hostEntries.length > 0 && (
-                            <div className="space-y-2">
-                                <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                                    Hosts ({hostEntries.length})
-                                </p>
-                                {hostEntries.map(renderEntry)}
-                            </div>
-                        )}
-                        <div className="space-y-2">
-                            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                                Participants ({memberEntries.length})
-                            </p>
-                            {memberEntries.length > 0 ? (
-                                memberEntries.map(renderEntry)
-                            ) : (
-                                <p className="text-xs text-slate-500 px-1">
-                                    No other participants yet.
-                                </p>
+                <div className="space-y-2">
+                    <p className="text-sm font-medium text-white px-1">In the meeting</p>
+                    {searchQuery && sortedEntries.length === 0 ? (
+                        <p className="text-xs text-[#9aa0a6] text-center py-4">
+                            No people match &ldquo;{search.trim()}&rdquo;.
+                        </p>
+                    ) : (
+                        <div className="rounded-xl bg-[#282a2c]">
+                            <button
+                                type="button"
+                                onClick={() => setContributorsOpen((prev) => !prev)}
+                                aria-expanded={contributorsOpen}
+                                className="w-full flex items-center gap-2 px-3.5 py-3 cursor-pointer"
+                            >
+                                <ChevronDown
+                                    className={`w-4 h-4 text-[#c4c7c5] transition-transform ${
+                                        contributorsOpen ? "" : "-rotate-90"
+                                    }`}
+                                />
+                                <span className="flex-1 text-left text-sm font-medium text-[#e3e3e3]">
+                                    Contributors
+                                </span>
+                                <span className="min-w-5 h-5 px-1.5 rounded-full bg-[#e3e3e3] text-[#1f1f1f] flex items-center justify-center text-[11px] font-semibold">
+                                    {sortedEntries.length}
+                                </span>
+                            </button>
+                            {contributorsOpen && (
+                                <>
+                                    <div className="mx-3.5 border-t border-white/10" />
+                                    <div className="p-1.5 space-y-0.5">
+                                        {sortedEntries.map(renderEntry)}
+                                    </div>
+                                </>
                             )}
                         </div>
-                    </>
-                )}
+                    )}
+                </div>
             </div>
         </div>
     );

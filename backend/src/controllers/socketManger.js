@@ -137,7 +137,9 @@ import { recordHostAction } from "../utils/hostActionLog.js";
 import {
     clearRoomState,
     clearSocketFromRoomState,
+    getRoomState,
     getRoomStateSnapshot,
+    updateRoomState,
 } from "../utils/roomState.js";
 import jwt from "jsonwebtoken";
 
@@ -468,8 +470,38 @@ const broadcastMeetingSettings = (code, payload) => {
     const key = code.toLowerCase();
     const entry = meetingCache.get(key);
     if (entry) entry.settings = { ...entry.settings, ...payload.settings };
-    for (const socketId of getSocketIdsForCode(key)) {
+    const peerIds = getSocketIdsForCode(key);
+    for (const socketId of peerIds) {
         ioInstance?.to(socketId).emit("meeting-settings-updated", { code: key, ...payload });
+    }
+
+    // Task 16.6 — Server-side enforcement: turning off allowScreenShare stops non-privileged shares immediately.
+    if (payload?.settings?.allowScreenShare === false) {
+        const activeSharer = getRoomState(key).activeSharer;
+        const sharerId = activeSharer?.socketId;
+        if (sharerId && !isPrivilegedRole(participantRoles[key]?.[sharerId])) {
+            const snapshot = updateRoomState(key, { activeSharer: null });
+            if (participantMediaStatus[key]?.[sharerId]) {
+                participantMediaStatus[key][sharerId] = {
+                    ...participantMediaStatus[key][sharerId],
+                    screenSharing: false,
+                    screenStreamId: null,
+                };
+            }
+            ioInstance?.to(sharerId).emit("screen-share-stopped", {
+                reason: "setting-disabled",
+                message: "The host turned off screen sharing.",
+            });
+            for (const peerId of peerIds) {
+                if (participantMediaStatus[key]?.[sharerId]) {
+                    ioInstance?.to(peerId).emit("media-status-updated", {
+                        socketId: sharerId,
+                        status: participantMediaStatus[key][sharerId],
+                    });
+                }
+                ioInstance?.to(peerId).emit("room-state", snapshot);
+            }
+        }
     }
 };
 
@@ -1108,6 +1140,7 @@ const connectToSocket = (server) => {
                 micOn: false,
                 cameraOn: false,
                 screenSharing: false,
+                screenStreamId: null,
             };
 
             if (!participantAvatars[roomKey]) {
@@ -1595,10 +1628,13 @@ const connectToSocket = (server) => {
             if (!participantMediaStatus[roomKey]) {
                 participantMediaStatus[roomKey] = {};
             }
+            const isSharing = Boolean(payload?.screenSharing);
+            const rawStreamId = typeof payload?.screenStreamId === "string" ? payload.screenStreamId.trim() : "";
             const nextStatus = {
                 micOn: Boolean(payload?.micOn),
                 cameraOn: Boolean(payload?.cameraOn),
-                screenSharing: Boolean(payload?.screenSharing),
+                screenSharing: isSharing,
+                screenStreamId: isSharing && rawStreamId ? rawStreamId.slice(0, 128) : null,
             };
             participantMediaStatus[roomKey][socket.id] = nextStatus;
             for (const peerId of connections[roomKey]) {
@@ -1630,6 +1666,231 @@ const connectToSocket = (server) => {
             }
             return safeAck(ack, { ok: true, right });
         })
+
+        // Task 16.3 — One active sharer at a time; first recorded by the server wins, host/co-host may take over.
+        socket.on("screen-share-start", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            const rightCheck = checkParticipantRightForSocket(socket.id, roomCode, PARTICIPANT_RIGHTS.SCREEN_SHARE);
+            if (!rightCheck.allowed) {
+                io.to(socket.id).emit("permission-denied", {
+                    action: PARTICIPANT_RIGHTS.SCREEN_SHARE,
+                    code: rightCheck.code,
+                    message: rightCheck.message,
+                });
+                return safeAck(ack, { ok: false, code: rightCheck.code, message: rightCheck.message });
+            }
+
+            const callerRole = participantRoles[roomCode]?.[socket.id] || ROLES.PARTICIPANT;
+            const callerIsPrivileged = isPrivilegedRole(callerRole);
+            const currentSharer = getRoomState(roomCode).activeSharer;
+            const sharerStillInRoom = Boolean(
+                currentSharer?.socketId && connections[roomCode].includes(currentSharer.socketId)
+            );
+
+            if (sharerStillInRoom && currentSharer.socketId !== socket.id) {
+                const sharerName =
+                    participants[roomCode]?.[currentSharer.socketId] ||
+                    currentSharer.displayName ||
+                    "Someone";
+                if (!callerIsPrivileged || !payload?.takeover) {
+                    return safeAck(ack, {
+                        ok: false,
+                        code: "ALREADY_SHARING",
+                        canTakeover: callerIsPrivileged,
+                        sharerName,
+                        message: `${sharerName} is already sharing.`,
+                    });
+                }
+
+                // Host or co-host takeover: stop the previous sharer's share.
+                io.to(currentSharer.socketId).emit("screen-share-stopped", {
+                    reason: "takeover",
+                    message: "Your screen share was stopped because the host started sharing.",
+                });
+                if (participantMediaStatus[roomCode]?.[currentSharer.socketId]) {
+                    const nextPrevStatus = {
+                        ...participantMediaStatus[roomCode][currentSharer.socketId],
+                        screenSharing: false,
+                        screenStreamId: null,
+                    };
+                    participantMediaStatus[roomCode][currentSharer.socketId] = nextPrevStatus;
+                    for (const peerId of connections[roomCode]) {
+                        io.to(peerId).emit("media-status-updated", {
+                            socketId: currentSharer.socketId,
+                            status: nextPrevStatus,
+                        });
+                    }
+                }
+            }
+
+            const rawStreamId = typeof payload?.streamId === "string" ? payload.streamId.trim() : "";
+            const displayName = participants[roomCode]?.[socket.id] || "Someone";
+            const snapshot = updateRoomState(roomCode, {
+                activeSharer: {
+                    socketId: socket.id,
+                    displayName,
+                    streamId: rawStreamId ? rawStreamId.slice(0, 128) : null,
+                    hasAudio: Boolean(payload?.hasAudio),
+                },
+            });
+            for (const peerId of connections[roomCode]) {
+                io.to(peerId).emit("room-state", snapshot);
+            }
+            return safeAck(ack, { ok: true, activeSharer: snapshot.activeSharer });
+        });
+
+        socket.on("screen-share-stop", (ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, { ok: true });
+            }
+            if (getRoomState(roomCode).activeSharer?.socketId === socket.id) {
+                const snapshot = updateRoomState(roomCode, { activeSharer: null });
+                for (const peerId of connections[roomCode]) {
+                    io.to(peerId).emit("room-state", snapshot);
+                }
+            }
+            return safeAck(ack, { ok: true });
+        });
+
+        // Task 16.6 — Host or co-host stops another participant's screen share (co-hosts cannot stop the host).
+        socket.on("stop-screen-share", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.STOP_SCREEN_SHARE, { targetSocketId, ack })) {
+                return;
+            }
+
+            if (!targetSocketId || !connections[roomCode].includes(targetSocketId)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "TARGET_NOT_FOUND",
+                    message: "Participant is no longer in this meeting.",
+                });
+            }
+
+            if (targetSocketId === socket.id) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "INVALID_TARGET",
+                    message: "Use Stop sharing to end your own screen share.",
+                });
+            }
+
+            const isTargetSharing =
+                getRoomState(roomCode).activeSharer?.socketId === targetSocketId ||
+                Boolean(participantMediaStatus[roomCode]?.[targetSocketId]?.screenSharing);
+            if (!isTargetSharing) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_SHARING",
+                    message: "That participant is not sharing their screen.",
+                });
+            }
+
+            const snapshot =
+                getRoomState(roomCode).activeSharer?.socketId === targetSocketId
+                    ? updateRoomState(roomCode, { activeSharer: null })
+                    : null;
+
+            if (participantMediaStatus[roomCode]?.[targetSocketId]) {
+                participantMediaStatus[roomCode][targetSocketId] = {
+                    ...participantMediaStatus[roomCode][targetSocketId],
+                    screenSharing: false,
+                    screenStreamId: null,
+                };
+            }
+
+            io.to(targetSocketId).emit("screen-share-stopped", {
+                reason: "host-stopped",
+                message: "The host stopped your screen share.",
+                byRole: participantRoles[roomCode]?.[socket.id] || null,
+            });
+
+            for (const peerId of connections[roomCode]) {
+                if (participantMediaStatus[roomCode]?.[targetSocketId]) {
+                    io.to(peerId).emit("media-status-updated", {
+                        socketId: targetSocketId,
+                        status: participantMediaStatus[roomCode][targetSocketId],
+                    });
+                }
+                if (snapshot) {
+                    io.to(peerId).emit("room-state", snapshot);
+                }
+            }
+
+            logSocketHostAction(socket.id, roomCode, "stop-screen-share", targetSocketId);
+            return safeAck(ack, { ok: true, targetSocketId });
+        });
+
+        // Task 17.7 — Host or co-host spotlights a participant for everyone (or clears spotlight with null).
+        socket.on("set-spotlight", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" && payload.targetSocketId
+                ? payload.targetSocketId
+                : null;
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.SPOTLIGHT_PARTICIPANT, { targetSocketId, ack })) {
+                return;
+            }
+
+            if (!targetSocketId) {
+                const prevId = getRoomState(roomCode).spotlight?.socketId || null;
+                const snapshot = updateRoomState(roomCode, { spotlight: null });
+                for (const peerId of connections[roomCode]) {
+                    io.to(peerId).emit("room-state", snapshot);
+                }
+                logSocketHostAction(socket.id, roomCode, "remove-spotlight", prevId);
+                return safeAck(ack, { ok: true, spotlight: null });
+            }
+
+            if (!connections[roomCode].includes(targetSocketId)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "TARGET_NOT_FOUND",
+                    message: "Participant is no longer in this meeting.",
+                });
+            }
+
+            const snapshot = updateRoomState(roomCode, {
+                spotlight: {
+                    socketId: targetSocketId,
+                    displayName: participants[roomCode]?.[targetSocketId] || "",
+                    setBy: socket.id,
+                    setAt: Date.now(),
+                },
+            });
+            for (const peerId of connections[roomCode]) {
+                io.to(peerId).emit("room-state", snapshot);
+            }
+            logSocketHostAction(socket.id, roomCode, "spotlight", targetSocketId);
+            return safeAck(ack, { ok: true, spotlight: snapshot.spotlight });
+        });
 
         socket.on("leave-waiting-room", () => {
             removeFromWaitingRoom(socket.id);
