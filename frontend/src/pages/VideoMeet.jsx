@@ -36,6 +36,14 @@ import {
 
 const server_url = server;
 
+// Task P.2 — Per-room live state snapshot received on join and on reconnect.
+const EMPTY_ROOM_STATE = {
+    activeSharer: null,
+    spotlight: null,
+    raisedHands: [],
+    activePoll: null,
+};
+
 const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode = "", onJoinRejected }) => {
 
     const { userData, getAccessToken, updateMeetingSettings, endMeeting, getMeetingPassword } = useContext(AuthContext);
@@ -76,6 +84,10 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     // Task 12.1 / 12.2 — Live mic, camera, screen-share status and avatars per participant.
     const [participantMediaStatus, setParticipantMediaStatus] = useState({});
     const [participantAvatars, setParticipantAvatars] = useState({});
+    // Task P.2 — Live room state snapshot (activeSharer, spotlight, raisedHands, activePoll).
+    const [roomState, setRoomState] = useState(EMPTY_ROOM_STATE);
+    const roomStateRef = useRef(roomState);
+    roomStateRef.current = roomState;
     const [showParticipants, setShowParticipants] = useState(false);
     // Task 12.4 — Live search filter for the participant panel.
     const [participantSearch, setParticipantSearch] = useState("");
@@ -1662,6 +1674,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     // Ends the call locally after the server removed this user or ended the meeting.
     const exitMeeting = (rejection) => {
         teardownCall();
+        setRoomState(EMPTY_ROOM_STATE);
         setReconnecting(false);
         setConnectionLost(false);
         onJoinRejectedRef.current?.(rejection);
@@ -1839,6 +1852,17 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         },
 
         'chat-message': addMessage,
+
+        // Task P.2 — Receive live room state snapshot on join, reconnect, or state updates.
+        'room-state': (snapshot) => {
+            if (!snapshot || typeof snapshot !== "object") return;
+            setRoomState({
+                activeSharer: snapshot.activeSharer ?? null,
+                spotlight: snapshot.spotlight ?? null,
+                raisedHands: Array.isArray(snapshot.raisedHands) ? snapshot.raisedHands : [],
+                activePoll: snapshot.activePoll ?? null,
+            });
+        },
 
         // Task 13.8 — Receive the latest 200 messages when joining late or reconnecting.
         'chat-history': (history) => {
