@@ -133,6 +133,7 @@ import {
     assertPermission,
     assertParticipantRight,
 } from "../utils/permissions.js";
+import { recordHostAction } from "../utils/hostActionLog.js";
 import jwt from "jsonwebtoken";
 
 let connections = {};
@@ -142,6 +143,12 @@ let timeOnline = {};
 let participants = {};
 // Task 7.1 — Role of every admitted socket, per meeting code: code -> { socketId: role }.
 const participantRoles = {};
+// Task 13.8 — Keep at most 200 chat messages per room for late joiners & deduplicate retries.
+const MAX_CHAT_HISTORY = 200;
+const seenChatMessageIds = new Map(); // roomKey -> Set<id>
+// Task 12.1 / 12.2 — Live mic/camera/screen-share status and avatars per meeting code.
+const participantMediaStatus = {};
+const participantAvatars = {};
 // Task 5.5 — Track 5-minute empty-room timers per meeting code.
 const emptyRoomTimers = new Map();
 const EMPTY_ROOM_TIMEOUT_MS = 5 * 60 * 1000;
@@ -411,6 +418,30 @@ const requireSocketPermission = (socketId, roomCode, action, { targetSocketId = 
     }
     return true;
 };
+
+// Task 9.10 — Identity snapshots for the host action audit log.
+const describeSocket = (socketId, roomCode) => {
+    const identity = socketIdentity[socketId];
+    return {
+        userId: identity?.userId ? String(identity.userId) : null,
+        guestId: !identity?.userId && identity?.guest?.guestId ? String(identity.guest.guestId) : null,
+        name: participants[roomCode]?.[socketId] || identity?.displayName || null,
+        role: participantRoles[roomCode]?.[socketId] || null,
+    };
+};
+
+const logSocketHostAction = (actorSocketId, roomCode, action, targetSocketId = null, details = null) => {
+    recordHostAction({
+        meetingCode: roomCode,
+        action,
+        actor: describeSocket(actorSocketId, roomCode),
+        target: targetSocketId ? describeSocket(targetSocketId, roomCode) : null,
+        details,
+    });
+};
+
+// Task 9.10 — Several managers acting on the same person at once: only the first remove/ban proceeds.
+const pendingTargetActions = new Set();
 
 // Task 7.3 — Enforce participant & guest rights against live meeting settings.
 const checkParticipantRightForSocket = (socketId, roomCode, right) => {
@@ -758,6 +789,12 @@ const leaveCurrentMeeting = (socketId, defaultReason = "left") => {
     if (participantRoles[roomCode]) {
         delete participantRoles[roomCode][socketId];
     }
+    if (participantMediaStatus[roomCode]) {
+        delete participantMediaStatus[roomCode][socketId];
+    }
+    if (participantAvatars[roomCode]) {
+        delete participantAvatars[roomCode][socketId];
+    }
 
     broadcastWaitingHostPresence(roomCode);
 
@@ -765,6 +802,8 @@ const leaveCurrentMeeting = (socketId, defaultReason = "left") => {
         delete connections[roomCode];
         delete participants[roomCode];
         delete participantRoles[roomCode];
+        delete participantMediaStatus[roomCode];
+        delete participantAvatars[roomCode];
         if (getActiveParticipantCount(roomCode) === 0) {
             scheduleEmptyRoomEnd(roomCode);
         }
@@ -785,6 +824,8 @@ const broadcastMeetingEnded = (code) => {
             delete connections[roomKey];
             delete participants[roomKey];
             delete participantRoles[roomKey];
+            delete participantMediaStatus[roomKey];
+            delete participantAvatars[roomKey];
         }
     }
     const waiting = waitingRoomSockets.get(key);
@@ -821,9 +862,9 @@ const connectToSocket = (server) => {
             const callback = typeof isReconnect === "function" ? isReconnect : ack;
             const reconnectFlag = typeof isReconnect === "boolean" ? isReconnect : false;
 
-            const reject = (code, message) => {
-                safeAck(callback, { ok: false, code, message });
-                io.to(socket.id).emit("join-rejected", { code, message });
+            const reject = (code, message, extra = {}) => {
+                safeAck(callback, { ok: false, code, message, ...extra });
+                io.to(socket.id).emit("join-rejected", { code, message, ...extra });
                 socket.disconnect(true);
             };
 
@@ -858,13 +899,19 @@ const connectToSocket = (server) => {
                 : null;
             const wasAdmitted = hasBeenAdmitted(joinCode, candidateKey);
 
+            const rawPassword =
+                password && typeof password === "object" ? password.password || "" : password || "";
+            const invitePasscode =
+                password && typeof password === "object" ? password.invitePasscode || "" : "";
+
             let check;
             try {
                 check = await runOrderedJoinChecks({
                     code: joinCode,
                     accessToken,
                     guestPass,
-                    password,
+                    password: rawPassword,
+                    invitePasscode,
                     reconnectGraceEntry,
                     wasAdmitted,
                 });
@@ -874,7 +921,11 @@ const connectToSocket = (server) => {
             }
 
             if (!check.ok) {
-                return reject(check.code, check.message);
+                return reject(
+                    check.code,
+                    check.message,
+                    check.retryAfterMs ? { retryAfterMs: check.retryAfterMs } : {}
+                );
             }
 
             if (!socket.connected) return;
@@ -1035,6 +1086,29 @@ const connectToSocket = (server) => {
             }
             participantRoles[roomKey][socket.id] = check.role;
 
+            if (!participantMediaStatus[roomKey]) {
+                participantMediaStatus[roomKey] = {};
+            }
+            participantMediaStatus[roomKey][socket.id] = {
+                micOn: false,
+                cameraOn: false,
+                screenSharing: false,
+            };
+
+            if (!participantAvatars[roomKey]) {
+                participantAvatars[roomKey] = {};
+            }
+            let avatarUrl = null;
+            if (userId) {
+                try {
+                    const userDoc = await User.findById(userId).select("avatar").lean();
+                    avatarUrl = userDoc?.avatar || null;
+                } catch {
+                    avatarUrl = null;
+                }
+            }
+            participantAvatars[roomKey][socket.id] = avatarUrl;
+
             timeOnline[socket.id] = new Date();
 
             const selfInfo = {
@@ -1048,7 +1122,21 @@ const connectToSocket = (server) => {
 
             // Send participant info only to users in this meeting.
             for (let a = 0; a < connections[roomKey].length; a++) {
-                io.to(connections[roomKey][a]).emit("user-joined", socket.id, connections[roomKey], participants[roomKey], participantRoles[roomKey], getGuestFlags(roomKey))
+                io.to(connections[roomKey][a]).emit(
+                    "user-joined",
+                    socket.id,
+                    connections[roomKey],
+                    participants[roomKey],
+                    participantRoles[roomKey],
+                    getGuestFlags(roomKey),
+                    participantMediaStatus[roomKey],
+                    participantAvatars[roomKey]
+                );
+            }
+
+            // Task 13.8 — Send the latest 200 chat messages to late joiners / reconnecting users.
+            if (Array.isArray(messages[roomKey]) && messages[roomKey].length > 0) {
+                io.to(socket.id).emit("chat-history", messages[roomKey].slice(-MAX_CHAT_HISTORY));
             }
 
             if (check.role === ROLES.HOST) {
@@ -1097,7 +1185,10 @@ const connectToSocket = (server) => {
             io.to(toId).emit("signal", socket.id, message);
         })
 
-        socket.on("chat-message", (data, clientSender, ack) => {
+        socket.on("chat-message", (data, clientSender, maybeAckOrClientId, maybeAck) => {
+            const clientMsgId = typeof maybeAckOrClientId === "string" ? maybeAckOrClientId : null;
+            const ack = typeof maybeAckOrClientId === "function" ? maybeAckOrClientId : maybeAck;
+
             const matchingRoom = socketRoom[socket.id];
             if (!matchingRoom || !connections[matchingRoom]) {
                 return safeAck(ack, { ok: false, code: "NOT_IN_MEETING", message: "You are not connected to this meeting." });
@@ -1113,8 +1204,25 @@ const connectToSocket = (server) => {
             if (!text) {
                 return safeAck(ack, { ok: false, code: "EMPTY_MESSAGE", message: "Message cannot be empty." });
             }
-            if (text.length > 2000) {
-                return safeAck(ack, { ok: false, code: "MESSAGE_TOO_LONG", message: "Message must be at most 2000 characters." });
+            if (text.length > 1000) {
+                return safeAck(ack, { ok: false, code: "MESSAGE_TOO_LONG", message: "Message must be at most 1,000 characters." });
+            }
+
+            // Task 13.8 — Deduplicate retry attempts so a retried message is sent at most once.
+            if (clientMsgId) {
+                let seen = seenChatMessageIds.get(matchingRoom);
+                if (!seen) {
+                    seen = new Set();
+                    seenChatMessageIds.set(matchingRoom, seen);
+                }
+                if (seen.has(clientMsgId)) {
+                    return safeAck(ack, { ok: true, id: clientMsgId, deduplicated: true });
+                }
+                seen.add(clientMsgId);
+                if (seen.size > MAX_CHAT_HISTORY * 3) {
+                    const first = seen.values().next().value;
+                    seen.delete(first);
+                }
             }
 
             // Task 6.6 / 13.3 — Slow down rapid chat spam without silently dropping.
@@ -1124,18 +1232,27 @@ const connectToSocket = (server) => {
                 return safeAck(ack, { ok: false, code: "RATE_LIMITED", message: msg });
             }
 
-            const sender = participants[matchingRoom]?.[socket.id] || clientSender;
+            // Task 13.5 — Authoritative sender identity from the room's participant map; never trust client-supplied sender.
+            const sender = participants[matchingRoom]?.[socket.id];
+            if (!sender) {
+                return safeAck(ack, { ok: false, code: "NOT_IN_MEETING", message: "You are not connected to this meeting." });
+            }
 
             if (messages[matchingRoom] === undefined) {
                 messages[matchingRoom] = [];
             }
 
-            messages[matchingRoom].push({ sender, data: text, "socket-id-sender": socket.id });
+            const sentAt = Date.now();
+            const msgId = clientMsgId || `${sentAt}-${Math.random().toString(36).slice(2, 8)}`;
+            messages[matchingRoom].push({ id: msgId, sender, data: text, "socket-id-sender": socket.id, sentAt });
+            if (messages[matchingRoom].length > MAX_CHAT_HISTORY) {
+                messages[matchingRoom].splice(0, messages[matchingRoom].length - MAX_CHAT_HISTORY);
+            }
 
             connections[matchingRoom].forEach((elem) => {
-                io.to(elem).emit("chat-message", text, sender, socket.id);
+                io.to(elem).emit("chat-message", text, sender, socket.id, sentAt, msgId);
             });
-            return safeAck(ack, { ok: true });
+            return safeAck(ack, { ok: true, id: msgId });
         })
 
         // Task 7.2 — Central guard for restricted socket actions (wired to Features 7.5–9).
@@ -1252,6 +1369,12 @@ const connectToSocket = (server) => {
                     });
                 }
 
+                logSocketHostAction(
+                    socket.id,
+                    roomCode,
+                    makeCoHost ? "make-cohost" : "remove-cohost",
+                    targetSocketId
+                );
                 return safeAck(ack, { ok: true, targetSocketId, role: nextRole });
             } catch (err) {
                 console.error("Failed to update co-host status:", err);
@@ -1379,6 +1502,7 @@ const connectToSocket = (server) => {
                     }
                 }
 
+                logSocketHostAction(socket.id, roomCode, "transfer-host", targetSocketId);
                 return safeAck(ack, { ok: true, targetSocketId, role: actorNextRole });
             } catch (err) {
                 console.error("Failed to transfer host:", err);
@@ -1445,6 +1569,27 @@ const connectToSocket = (server) => {
             }
             return safeAck(ack, { ok: true, displayName: assignedName });
         })
+
+        // Task 12.1 — Broadcast live mic, camera, and screen-share status to everyone in the room.
+        socket.on("media-status-update", (payload) => {
+            const roomKey = socketRoom[socket.id];
+            if (!roomKey || !connections[roomKey]) return;
+            if (!participantMediaStatus[roomKey]) {
+                participantMediaStatus[roomKey] = {};
+            }
+            const nextStatus = {
+                micOn: Boolean(payload?.micOn),
+                cameraOn: Boolean(payload?.cameraOn),
+                screenSharing: Boolean(payload?.screenSharing),
+            };
+            participantMediaStatus[roomKey][socket.id] = nextStatus;
+            for (const peerId of connections[roomKey]) {
+                io.to(peerId).emit("media-status-updated", {
+                    socketId: socket.id,
+                    status: nextStatus,
+                });
+            }
+        });
 
         // Task 7.3 — Server-side check for participant rights (unmute, screenShare, chat, rename).
         socket.on("check-participant-right", (right, ack) => {
@@ -1513,6 +1658,16 @@ const connectToSocket = (server) => {
 
             io.to(targetSocketId).emit("waiting-room-admitted", { code: roomCode });
             broadcastWaitingListToPrivileged(roomCode);
+            recordHostAction({
+                meetingCode: roomCode,
+                action: "admit-waiting",
+                actor: describeSocket(socket.id, roomCode),
+                target: {
+                    userId: entry.userId ? String(entry.userId) : null,
+                    guestId: entry.guest?.guestId ? String(entry.guest.guestId) : null,
+                    name: entry.displayName || null,
+                },
+            });
             return safeAck(ack, { ok: true, targetSocketId });
         })
 
@@ -1539,6 +1694,7 @@ const connectToSocket = (server) => {
                     message: "Already handled",
                 });
             }
+            logSocketHostAction(socket.id, roomCode, "admit-all-waiting", null, { count });
             return safeAck(ack, { ok: true, count });
         })
 
@@ -1596,7 +1752,560 @@ const connectToSocket = (server) => {
                 retryAfterMs: DENY_COOLDOWN_MS,
             });
             broadcastWaitingListToPrivileged(roomCode);
+            recordHostAction({
+                meetingCode: roomCode,
+                action: "deny-waiting",
+                actor: describeSocket(socket.id, roomCode),
+                target: {
+                    userId: entry.userId ? String(entry.userId) : null,
+                    guestId: entry.guest?.guestId ? String(entry.guest.guestId) : null,
+                    name: entry.displayName || null,
+                },
+                details: customMessage ? { message: customMessage } : null,
+            });
             return safeAck(ack, { ok: true, targetSocketId });
+        })
+
+        // Task 9.1 — Host or co-host mutes a single participant immediately.
+        socket.on("mute-participant", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MUTE_PARTICIPANT, { targetSocketId, ack })) {
+                return;
+            }
+
+            if (!targetSocketId || !connections[roomCode].includes(targetSocketId)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "TARGET_NOT_FOUND",
+                    message: "Participant is no longer in this meeting.",
+                });
+            }
+
+            if (targetSocketId === socket.id) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "INVALID_TARGET",
+                    message: "Use your microphone button to mute yourself.",
+                });
+            }
+
+            io.to(targetSocketId).emit("force-muted", {
+                message: "The host muted you.",
+                byRole: participantRoles[roomCode]?.[socket.id] || null,
+                muteScreenShareAudio: true,
+                muteAll: false,
+            });
+            logSocketHostAction(socket.id, roomCode, "mute-participant", targetSocketId);
+
+            return safeAck(ack, { ok: true, targetSocketId });
+        })
+
+        // Task 9.2 — Host or co-host invites a participant to unmute (never forces mic on).
+        socket.on("ask-to-unmute", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MUTE_PARTICIPANT, { targetSocketId, ack })) {
+                return;
+            }
+
+            if (!targetSocketId || !connections[roomCode].includes(targetSocketId)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "TARGET_NOT_FOUND",
+                    message: "Participant is no longer in this meeting.",
+                });
+            }
+
+            if (targetSocketId === socket.id) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "INVALID_TARGET",
+                    message: "Use your microphone button to unmute yourself.",
+                });
+            }
+
+            const actorRole = participantRoles[roomCode]?.[socket.id] || null;
+            const actorLabel = actorRole === ROLES.COHOST ? "A co-host" : "The host";
+            io.to(targetSocketId).emit("unmute-requested", {
+                fromSocketId: socket.id,
+                fromName: participants[roomCode]?.[socket.id] || actorLabel,
+                byRole: actorRole,
+                message: `${actorLabel} would like you to unmute.`,
+            });
+            logSocketHostAction(socket.id, roomCode, "ask-to-unmute", targetSocketId);
+
+            return safeAck(ack, { ok: true, targetSocketId });
+        })
+
+        // Task 9.1 — Host or co-host mutes everyone except host & co-hosts, with optional self-unmute lock.
+        socket.on("mute-all", async (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const disableSelfUnmute = Boolean(payload?.disableSelfUnmute);
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MUTE_PARTICIPANT, { ack })) {
+                return;
+            }
+
+            const actorRole = participantRoles[roomCode]?.[socket.id] || ROLES.HOST;
+            let mutedCount = 0;
+
+            for (const sid of [...connections[roomCode]]) {
+                const role = participantRoles[roomCode]?.[sid];
+                // Host and co-hosts are never muted by Mute all.
+                if (isPrivilegedRole(role)) continue;
+                io.to(sid).emit("force-muted", {
+                    message: "The host muted you.",
+                    byRole: actorRole,
+                    muteScreenShareAudio: true,
+                    muteAll: true,
+                });
+                mutedCount += 1;
+            }
+
+            if (disableSelfUnmute) {
+                try {
+                    const meeting = await Meeting.findOne({ code: roomCode }).select("+passwordHash");
+                    if (meeting && meeting.settings?.allowSelfUnmute !== false) {
+                        meeting.set("settings.allowSelfUnmute", false);
+                        await meeting.save();
+                        const settingsObj = meeting.settings?.toObject
+                            ? meeting.settings.toObject()
+                            : { ...meeting.settings, allowSelfUnmute: false };
+                        const actorLabel = actorRole === ROLES.HOST ? "Host" : "Co-host";
+                        broadcastMeetingSettings(roomCode, {
+                            settings: settingsObj,
+                            hasPassword: Boolean(meeting.passwordHash),
+                            notices: [`${actorLabel} disabled participants unmuting themselves.`],
+                        });
+                    }
+                } catch (err) {
+                    console.error("Failed to disable self-unmute during mute-all:", err);
+                }
+            }
+
+            logSocketHostAction(socket.id, roomCode, "mute-all", null, {
+                mutedCount,
+                disableSelfUnmute,
+            });
+
+            return safeAck(ack, {
+                ok: true,
+                mutedCount,
+                allowSelfUnmute: !disableSelfUnmute,
+            });
+        })
+
+        // Task 9.3 — Host or co-host turns off a participant's camera.
+        socket.on("stop-video", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.STOP_VIDEO, { targetSocketId, ack })) {
+                return;
+            }
+
+            if (!targetSocketId || !connections[roomCode].includes(targetSocketId)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "TARGET_NOT_FOUND",
+                    message: "Participant is no longer in this meeting.",
+                });
+            }
+
+            if (targetSocketId === socket.id) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "INVALID_TARGET",
+                    message: "Use your camera button to turn off your own video.",
+                });
+            }
+
+            io.to(targetSocketId).emit("force-video-stopped", {
+                message: "The host stopped your video.",
+                byRole: participantRoles[roomCode]?.[socket.id] || null,
+            });
+            logSocketHostAction(socket.id, roomCode, "stop-video", targetSocketId);
+
+            return safeAck(ack, { ok: true, targetSocketId });
+        })
+
+        // Task 9.3 — Host or co-host invites a participant to start their camera (never forces camera on).
+        socket.on("ask-to-start-video", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.STOP_VIDEO, { targetSocketId, ack })) {
+                return;
+            }
+
+            if (!targetSocketId || !connections[roomCode].includes(targetSocketId)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "TARGET_NOT_FOUND",
+                    message: "Participant is no longer in this meeting.",
+                });
+            }
+
+            if (targetSocketId === socket.id) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "INVALID_TARGET",
+                    message: "Use your camera button to turn on your own video.",
+                });
+            }
+
+            const actorRole = participantRoles[roomCode]?.[socket.id] || null;
+            const actorLabel = actorRole === ROLES.COHOST ? "A co-host" : "The host";
+            io.to(targetSocketId).emit("start-video-requested", {
+                fromSocketId: socket.id,
+                fromName: participants[roomCode]?.[socket.id] || actorLabel,
+                byRole: actorRole,
+                message: `${actorLabel} would like you to start your video.`,
+            });
+            logSocketHostAction(socket.id, roomCode, "ask-to-start-video", targetSocketId);
+
+            return safeAck(ack, { ok: true, targetSocketId });
+        })
+
+        // Task 9.4 — Host or co-host removes a participant immediately and blocks rejoin/reconnect.
+        socket.on("remove-participant", async (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.REMOVE_PARTICIPANT, { targetSocketId, ack })) {
+                return;
+            }
+
+            if (!targetSocketId || !connections[roomCode].includes(targetSocketId)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "ALREADY_HANDLED",
+                    message: "Participant has already left this meeting.",
+                });
+            }
+
+            const targetIdentity = socketIdentity[targetSocketId];
+            const targetUserId = targetIdentity?.userId ? String(targetIdentity.userId) : null;
+            const targetGuestId = !targetUserId && targetIdentity?.guest?.guestId
+                ? String(targetIdentity.guest.guestId)
+                : null;
+            const targetKey = targetIdentity?.participantKey || null;
+            const lockKey = `${roomCode}:${targetKey || targetSocketId}`;
+            if (pendingTargetActions.has(lockKey)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "ALREADY_HANDLED",
+                    message: "Already handled",
+                });
+            }
+            pendingTargetActions.add(lockKey);
+            const targetSnapshot = describeSocket(targetSocketId, roomCode);
+
+            try {
+                if (targetUserId) {
+                    await Meeting.updateOne(
+                        { code: roomCode },
+                        {
+                            $addToSet: { removedUserIds: targetUserId },
+                            $pull: { coHostIds: targetUserId },
+                        }
+                    );
+                    const cached = meetingCache.get(roomCode);
+                    if (cached) {
+                        cached.coHostIds = (cached.coHostIds || []).filter((id) => id !== targetUserId);
+                    }
+                } else if (targetGuestId) {
+                    await Meeting.updateOne(
+                        { code: roomCode },
+                        {
+                            $addToSet: { removedGuestIds: targetGuestId },
+                            $pull: { coHostGuestIds: targetGuestId },
+                        }
+                    );
+                    const cached = meetingCache.get(roomCode);
+                    if (cached) {
+                        cached.coHostGuestIds = (cached.coHostGuestIds || []).filter((id) => id !== targetGuestId);
+                    }
+                }
+            } catch (err) {
+                console.error("Failed to record participant removal:", err);
+                pendingTargetActions.delete(lockKey);
+                return safeAck(ack, {
+                    ok: false,
+                    code: "ERROR",
+                    message: "Could not remove participant. Please try again.",
+                });
+            }
+
+            if (targetKey) {
+                admittedParticipants.get(roomCode)?.delete(targetKey);
+                const graceKey = `${roomCode}:${targetKey}`;
+                const grace = reconnectGrace.get(graceKey);
+                if (grace?.timer) clearTimeout(grace.timer);
+                reconnectGrace.delete(graceKey);
+            }
+
+            const affectedSockets = targetKey
+                ? (connections[roomCode] || []).filter((sid) => socketIdentity[sid]?.participantKey === targetKey)
+                : [targetSocketId];
+
+            for (const sid of affectedSockets) {
+                socketLeaveReason[sid] = "removed";
+                io.to(sid).emit("participant-removed", {
+                    code: "REMOVED",
+                    message: "You were removed by the host.",
+                });
+                leaveCurrentMeeting(sid, "removed");
+                const targetSock = io.sockets.sockets.get(sid);
+                if (targetSock) {
+                    targetSock.disconnect(true);
+                }
+            }
+            pendingTargetActions.delete(lockKey);
+            recordHostAction({
+                meetingCode: roomCode,
+                action: "remove-participant",
+                actor: describeSocket(socket.id, roomCode),
+                target: targetSnapshot,
+            });
+
+            return safeAck(ack, { ok: true, targetSocketId });
+        })
+
+        // Task 9.5 — Host or co-host permanently bans a participant from this meeting code.
+        socket.on("ban-participant", async (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.BAN_PARTICIPANT, { targetSocketId, ack })) {
+                return;
+            }
+
+            if (!targetSocketId || !connections[roomCode].includes(targetSocketId)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "ALREADY_HANDLED",
+                    message: "Participant has already left this meeting.",
+                });
+            }
+
+            const targetIdentity = socketIdentity[targetSocketId];
+            const targetUserId = targetIdentity?.userId ? String(targetIdentity.userId) : null;
+            const targetGuestId = !targetUserId && targetIdentity?.guest?.guestId
+                ? String(targetIdentity.guest.guestId)
+                : null;
+            const targetKey = targetIdentity?.participantKey || null;
+            const lockKey = `${roomCode}:${targetKey || targetSocketId}`;
+            if (pendingTargetActions.has(lockKey)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "ALREADY_HANDLED",
+                    message: "Already handled",
+                });
+            }
+            pendingTargetActions.add(lockKey);
+            const targetSnapshot = describeSocket(targetSocketId, roomCode);
+
+            try {
+                if (targetUserId) {
+                    await Meeting.updateOne(
+                        { code: roomCode },
+                        {
+                            $addToSet: { bannedUserIds: targetUserId },
+                            $pull: { coHostIds: targetUserId },
+                        }
+                    );
+                    const cached = meetingCache.get(roomCode);
+                    if (cached) {
+                        cached.coHostIds = (cached.coHostIds || []).filter((id) => id !== targetUserId);
+                    }
+                } else if (targetGuestId) {
+                    await Meeting.updateOne(
+                        { code: roomCode },
+                        {
+                            $addToSet: { bannedGuestIds: targetGuestId },
+                            $pull: { coHostGuestIds: targetGuestId },
+                        }
+                    );
+                    const cached = meetingCache.get(roomCode);
+                    if (cached) {
+                        cached.coHostGuestIds = (cached.coHostGuestIds || []).filter((id) => id !== targetGuestId);
+                    }
+                }
+            } catch (err) {
+                console.error("Failed to record participant ban:", err);
+                pendingTargetActions.delete(lockKey);
+                return safeAck(ack, {
+                    ok: false,
+                    code: "ERROR",
+                    message: "Could not ban participant. Please try again.",
+                });
+            }
+
+            if (targetKey) {
+                admittedParticipants.get(roomCode)?.delete(targetKey);
+                const graceKey = `${roomCode}:${targetKey}`;
+                const grace = reconnectGrace.get(graceKey);
+                if (grace?.timer) clearTimeout(grace.timer);
+                reconnectGrace.delete(graceKey);
+            }
+
+            const affectedSockets = targetKey
+                ? (connections[roomCode] || []).filter((sid) => socketIdentity[sid]?.participantKey === targetKey)
+                : [targetSocketId];
+
+            for (const sid of affectedSockets) {
+                socketLeaveReason[sid] = "removed";
+                io.to(sid).emit("participant-removed", {
+                    code: "BANNED",
+                    message: "You were banned from this meeting by the host.",
+                });
+                leaveCurrentMeeting(sid, "removed");
+                const targetSock = io.sockets.sockets.get(sid);
+                if (targetSock) {
+                    targetSock.disconnect(true);
+                }
+            }
+            pendingTargetActions.delete(lockKey);
+            recordHostAction({
+                meetingCode: roomCode,
+                action: "ban-participant",
+                actor: describeSocket(socket.id, roomCode),
+                target: targetSnapshot,
+            });
+
+            return safeAck(ack, { ok: true, targetSocketId });
+        })
+
+        // Task 9.8 — Host or co-host renames a participant immediately across tiles and participant list.
+        socket.on("rename-participant", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+            const rawName = typeof payload?.newName === "string" ? payload.newName : "";
+
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.RENAME_PARTICIPANT, { targetSocketId, ack })) {
+                return;
+            }
+
+            if (!targetSocketId || !connections[roomCode].includes(targetSocketId)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "TARGET_NOT_FOUND",
+                    message: "Participant is no longer in this meeting.",
+                });
+            }
+
+            const targetIdentity = socketIdentity[targetSocketId];
+            const isGuest = Boolean(targetIdentity?.guest);
+            const cleaned = rawName.trim().replace(/\s+/g, " ");
+
+            if (isGuest) {
+                const validation = validateGuestName(cleaned);
+                if (!validation.valid) {
+                    return safeAck(ack, { ok: false, code: "INVALID_NAME", message: validation.error });
+                }
+            } else if (cleaned.length < 2 || cleaned.length > 30) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "INVALID_NAME",
+                    message: "Display name must be between 2 and 30 characters.",
+                });
+            }
+
+            const previousName = participants[roomCode]?.[targetSocketId] || null;
+            const otherParticipants = { ...(participants[roomCode] || {}) };
+            delete otherParticipants[targetSocketId];
+            const assignedName = assignUniqueRoomName(otherParticipants, cleaned, isGuest);
+            participants[roomCode][targetSocketId] = assignedName;
+            if (targetIdentity) targetIdentity.displayName = cleaned;
+
+            io.to(targetSocketId).emit("self-info", {
+                socketId: targetSocketId,
+                displayName: assignedName,
+                role: participantRoles[roomCode]?.[targetSocketId],
+                isGuest,
+            });
+            if (targetSocketId !== socket.id) {
+                io.to(targetSocketId).emit("meeting-notice", {
+                    message: `The host changed your name to ${assignedName}.`,
+                });
+            }
+            for (const peerId of connections[roomCode]) {
+                io.to(peerId).emit("participant-info", targetSocketId, assignedName);
+            }
+            logSocketHostAction(socket.id, roomCode, "rename-participant", targetSocketId, {
+                from: previousName,
+                to: assignedName,
+            });
+
+            return safeAck(ack, { ok: true, targetSocketId, displayName: assignedName });
         })
 
         socket.on("leave-call", () => {
@@ -1628,8 +2337,28 @@ const getActiveParticipantCount = (code) => {
     return count;
 };
 
+// Task 11.5 — Active participant names and user IDs for the pre-join meeting info preview.
+const getActiveParticipantsSummary = (code) => {
+    if (!code) return [];
+    const suffix = `/${code.toLowerCase()}`;
+    const result = [];
+    for (const [roomKey, sockets] of Object.entries(connections)) {
+        const normalized = String(roomKey).split(/[?#]/)[0].replace(/\/+$/, "").toLowerCase();
+        if (normalized === code.toLowerCase() || normalized.endsWith(suffix)) {
+            for (const socketId of sockets || []) {
+                result.push({
+                    name: participants[roomKey]?.[socketId] || "Participant",
+                    userId: socketUserIds[socketId] || null,
+                });
+            }
+        }
+    }
+    return result;
+};
+
 export {
     getActiveParticipantCount,
+    getActiveParticipantsSummary,
     cancelEmptyRoomTimer,
     broadcastMeetingEnded,
     broadcastMeetingSettings,
