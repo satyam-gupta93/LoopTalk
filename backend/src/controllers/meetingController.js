@@ -2,13 +2,21 @@ import bcrypt from "bcrypt";
 import httpStatus from "http-status";
 import { Meeting } from "../models/meetingModel.js";
 import { Attendance } from "../models/attendanceModel.js";
+import { User } from "../models/userModel.js";
 import { generateMeetingCode, MEETING_CODE_REGEX } from "../utils/meetingCode.js";
 import { closeAllOpenVisitsForMeeting } from "../utils/attendance.js";
 import { signGuestPass, validateGuestName } from "../utils/guestPass.js";
 import { resolveRole } from "../utils/roles.js";
 import { ACTIONS, assertPermission } from "../utils/permissions.js";
+import { recordHostAction } from "../utils/hostActionLog.js";
+import {
+  encryptMeetingPassword,
+  decryptMeetingPassword,
+  signPasscodeInviteToken,
+} from "../utils/meetingPasswordCrypto.js";
 import {
   getActiveParticipantCount,
+  getActiveParticipantsSummary,
   cancelEmptyRoomTimer,
   broadcastMeetingEnded,
   broadcastMeetingSettings,
@@ -106,6 +114,7 @@ export const createMeeting = async (req, res) => {
     }
 
     let passwordHash = null;
+    let passwordEncrypted = null;
     if (body.password !== undefined && body.password !== null && body.password !== "") {
       if (typeof body.password !== "string") {
         errors.password = "Password must be text.";
@@ -119,6 +128,7 @@ export const createMeeting = async (req, res) => {
             errors.password = `Password must be ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} characters.`;
           } else {
             passwordHash = await bcrypt.hash(trimmedPassword, BCRYPT_ROUNDS);
+            passwordEncrypted = encryptMeetingPassword(trimmedPassword);
           }
         }
       }
@@ -152,6 +162,7 @@ export const createMeeting = async (req, res) => {
           status: "created",
           settings,
           passwordHash,
+          passwordEncrypted,
           // Keep legacy fields populated so existing history queries still see it.
           user_id: user.username,
           meetingCode: code,
@@ -211,6 +222,20 @@ export const getMeetingPreview = async (req, res) => {
       });
     }
 
+    const activeSummary = getActiveParticipantsSummary(meeting.code);
+    const activeUserIds = [...new Set(activeSummary.map((p) => p.userId).filter(Boolean))];
+    const avatarByUserId = new Map();
+    if (activeUserIds.length > 0) {
+      const users = await User.find({ _id: { $in: activeUserIds } }).select("avatar").lean();
+      for (const u of users) {
+        avatarByUserId.set(String(u._id), u.avatar || null);
+      }
+    }
+    const activeParticipants = activeSummary.slice(0, 6).map((p) => ({
+      name: p.name,
+      avatar: p.userId ? avatarByUserId.get(String(p.userId)) || null : null,
+    }));
+
     const preview = {
       code: meeting.code,
       title: meeting.title || "LoopTalk meeting",
@@ -224,7 +249,8 @@ export const getMeetingPreview = async (req, res) => {
         name: meeting.hostId?.name || meeting.hostId?.username || "Deleted user",
         avatar: meeting.hostId?.avatar || null,
       },
-      participantCount: getActiveParticipantCount(meeting.code),
+      participantCount: activeSummary.length,
+      participants: activeParticipants,
       hasPassword: Boolean(meeting.passwordHash),
       waitingRoom: Boolean(meeting.settings?.waitingRoom),
       allowGuests: meeting.settings?.allowGuests !== false,
@@ -361,6 +387,15 @@ export const endMeeting = async (req, res) => {
 
     await closeAllOpenVisitsForMeeting(meeting._id, "meeting ended");
     broadcastMeetingEnded(meeting.code);
+    recordHostAction({
+      meetingCode: meeting.code,
+      action: "end-meeting",
+      actor: {
+        userId: String(req.user._id),
+        name: req.user.name || req.user.username || null,
+        role: actorRole,
+      },
+    });
 
     return res.status(httpStatus.OK).json({
       success: true,
@@ -473,6 +508,7 @@ export const updateMeetingSettings = async (req, res) => {
 
     let passwordAction = null;
     let newPasswordHash = null;
+    let newPasswordEncrypted = null;
     if (Object.prototype.hasOwnProperty.call(body, "password")) {
       if (body.password === null || body.password === "") {
         if (meeting.passwordHash) passwordAction = "removed";
@@ -485,6 +521,7 @@ export const updateMeetingSettings = async (req, res) => {
         } else {
           passwordAction = meeting.passwordHash ? "changed" : "added";
           newPasswordHash = await bcrypt.hash(trimmed, BCRYPT_ROUNDS);
+          newPasswordEncrypted = encryptMeetingPassword(trimmed);
         }
       }
     }
@@ -513,9 +550,11 @@ export const updateMeetingSettings = async (req, res) => {
 
     if (passwordAction === "removed") {
       meeting.passwordHash = null;
+      meeting.passwordEncrypted = null;
       notices.push(`${actor} removed the meeting password.`);
     } else if (passwordAction) {
       meeting.passwordHash = newPasswordHash;
+      meeting.passwordEncrypted = newPasswordEncrypted;
       notices.push(`${actor} ${passwordAction} a meeting password.`);
     }
 
@@ -528,6 +567,22 @@ export const updateMeetingSettings = async (req, res) => {
 
     if (notices.length > 0) {
       broadcastMeetingSettings(meeting.code, { settings, hasPassword, notices });
+      const changedSettings = Object.fromEntries(
+        Object.entries(incoming).filter(([key, value]) => current[key] !== value)
+      );
+      recordHostAction({
+        meetingCode: meeting.code,
+        action: "change-settings",
+        actor: {
+          userId: String(req.user._id),
+          name: req.user.name || req.user.username || null,
+          role,
+        },
+        details: {
+          settings: changedSettings,
+          ...(passwordAction ? { password: passwordAction } : {}),
+        },
+      });
       // Task 8.6 — Turning the waiting room off mid-meeting immediately admits everyone currently waiting.
       if (current.waitingRoom === true && settings.waitingRoom === false) {
         admitAllWaitingInRoom(meeting.code);
@@ -541,6 +596,63 @@ export const updateMeetingSettings = async (req, res) => {
     });
   } catch (error) {
     console.error("Update meeting settings error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// Task 10.2 — Only the host and co-hosts can view the current meeting password.
+export const getMeetingPassword = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode }).select(
+      "+passwordHash +passwordEncrypted code hostId coHostIds"
+    );
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        message: "Meeting not found",
+      });
+    }
+
+    const role = getMeetingRole(meeting, req.user._id);
+    const perm = assertPermission({ actorRole: role, action: ACTIONS.CHANGE_SETTINGS });
+    if (!perm.allowed) {
+      return res.status(httpStatus.FORBIDDEN).json({
+        success: false,
+        code: perm.code,
+        message: perm.message,
+      });
+    }
+
+    const hasPassword = Boolean(meeting.passwordHash);
+    const password = hasPassword ? decryptMeetingPassword(meeting.passwordEncrypted) : null;
+    const passcodeToken = hasPassword
+      ? signPasscodeInviteToken(meeting.code, meeting.passwordHash)
+      : null;
+    const passcodeLink = passcodeToken
+      ? `${getClientBaseUrl()}/${meeting.code}?pwd=${encodeURIComponent(passcodeToken)}`
+      : null;
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      hasPassword,
+      password,
+      passcodeLink,
+      // A password set before viewing was supported (or under an old secret) can't be shown; set a new one.
+      viewable: !hasPassword || password !== null,
+    });
+  } catch (error) {
+    console.error("Get meeting password error:", error);
     return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
       success: false,
       message: "Something went wrong. Please try again shortly.",

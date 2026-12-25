@@ -50,6 +50,9 @@ const meetingSchema = new Schema(
     coHostIds: [{ type: Schema.Types.ObjectId, ref: "User" }],
     // Guests the host made co-host, keyed by guest pass id. Guests can never be host.
     coHostGuestIds: [{ type: String }],
+    // Removed users & guests (Task 9.4 — cannot rejoin this meeting unless host allows it again).
+    removedUserIds: [{ type: Schema.Types.ObjectId, ref: "User" }],
+    removedGuestIds: [{ type: String }],
     // Banned users & guests (Task 6.2 / Feature 9).
     bannedUserIds: [{ type: Schema.Types.ObjectId, ref: "User" }],
     bannedGuestIds: [{ type: String }],
@@ -73,6 +76,12 @@ const meetingSchema = new Schema(
       default: () => ({}),
     },
     passwordHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    // Encrypted copy so host & co-hosts can view the password (Task 10.2); never sent to participants.
+    passwordEncrypted: {
       type: String,
       default: null,
       select: false,

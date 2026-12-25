@@ -24,56 +24,6 @@ const StatusCard = ({ title, subtitle, action }) => (
   </div>
 );
 
-const PreviewBanner = ({ preview }) => {
-  if (!preview) return null;
-  const hostInitial = (preview.host?.name || "H").trim().charAt(0).toUpperCase();
-
-  return (
-    <div className="bg-slate-900 text-white border-b border-slate-800 px-4 py-3">
-      <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          {preview.host?.avatar ? (
-            <img
-              src={preview.host.avatar}
-              alt={preview.host.name}
-              className="h-9 w-9 rounded-full object-cover border border-slate-700 shrink-0"
-            />
-          ) : (
-            <div className="h-9 w-9 rounded-full bg-emerald-600 flex items-center justify-center text-sm font-bold shrink-0">
-              {hostInitial}
-            </div>
-          )}
-          <div className="min-w-0">
-            <div className="text-sm font-semibold truncate">{preview.title}</div>
-            <div className="text-xs text-slate-400">
-              Hosted by {preview.host?.name || "Deleted user"} •{" "}
-              {preview.participantCount === 1
-                ? "1 person inside"
-                : `${preview.participantCount} people inside`}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {preview.hasPassword && (
-            <span className="px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-200 border border-amber-500/30">
-              Password required
-            </span>
-          )}
-          {preview.waitingRoom && (
-            <span className="px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-200 border border-sky-500/30">
-              Waiting room on
-            </span>
-          )}
-          <span className="px-2.5 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
-            {preview.allowGuests ? "Guests allowed" : "Sign-in required"}
-          </span>
-        </div>
-      </div>
-    </div>
-  );
-};
-
 // Tasks 5.3, 5.4, 5.5 — Validates meeting code, runs pre-join preview checks, and supports host "Start again".
 export default function MeetingRoute() {
   const { url } = useParams();
@@ -81,6 +31,8 @@ export default function MeetingRoute() {
   const { userData, isLoading: authLoading, restartMeeting } = useContext(AuthContext);
 
   const code = extractMeetingCode(url || "");
+  const queryPasscode = new URLSearchParams(location.search).get("pwd") || "";
+  const invitePasscode = queryPasscode || location.state?.invitePasscode || "";
   const needsNormalization = Boolean(code && (url !== code || location.search || location.hash));
 
   const [loading, setLoading] = useState(Boolean(code && !needsNormalization));
@@ -174,7 +126,13 @@ export default function MeetingRoute() {
   }
 
   if (needsNormalization) {
-    return <Navigate to={`/${code}`} replace state={location.state} />;
+    return (
+      <Navigate
+        to={`/${code}`}
+        replace
+        state={{ ...(location.state || {}), ...(invitePasscode ? { invitePasscode } : {}) }}
+      />
+    );
   }
 
   if (loading || authLoading) {
@@ -310,18 +268,16 @@ export default function MeetingRoute() {
     }
   }
 
+  // Meeting title, host, participant count, and entry badges are shown once,
+  // inside the pre-join lobby in VideoMeet (Task 11.5) — no separate banner here.
   return (
-    <div className="min-h-screen flex flex-col">
-      <PreviewBanner preview={preview} />
-      <div className="flex-1">
-        <VideoMeet
-          key={code}
-          meetingCode={code}
-          initialPreview={preview}
-          guest={userData ? null : guestPass}
-          onJoinRejected={handleJoinRejected}
-        />
-      </div>
-    </div>
+    <VideoMeet
+      key={code}
+      meetingCode={code}
+      initialPreview={preview}
+      guest={userData ? null : guestPass}
+      invitePasscode={invitePasscode}
+      onJoinRejected={handleJoinRejected}
+    />
   );
 }
