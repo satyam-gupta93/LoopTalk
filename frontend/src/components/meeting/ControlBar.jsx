@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
     Video,
     VideoOff,
@@ -9,30 +9,118 @@ import {
     MonitorX,
     MessageSquare,
     Settings,
-    Users,
     Lock,
-    Unlock,
-    ShieldCheck,
+    LayoutGrid,
+    Maximize2,
+    Minimize2,
+    EyeOff,
+    FlipHorizontal2,
+    MoreVertical,
+    PictureInPicture2,
+    X,
 } from "lucide-react";
 
-const PARTICIPANT_PERMISSION_TOGGLES = [
-    { key: "allowChat", label: "Send chat messages" },
-    { key: "allowScreenShare", label: "Share their screen" },
-    { key: "allowSelfUnmute", label: "Unmute themselves" },
-    { key: "allowSelfRename", label: "Rename themselves" },
+const ICON_CLASS = "w-5 h-5";
+const ROUND_BUTTON_CLASS =
+    "h-10 w-10 sm:h-12 sm:w-12 rounded-full flex items-center justify-center transition cursor-pointer shrink-0";
+
+const sideButtonClass = (active) =>
+    active ? "bg-[#a8c7fa]/20 text-[#a8c7fa]" : "text-[#e3e3e3] hover:bg-[#333537]";
+
+const LAYOUT_OPTIONS = [
+    { id: "auto", label: "Auto (dynamic)", hint: "Grid, stage when sharing" },
+    { id: "grid", label: "Tiled (grid)", hint: "Equal tiles" },
+    { id: "speaker", label: "Speaker", hint: "Stage + bottom strip" },
+    { id: "sidebar", label: "Sidebar", hint: "Stage + side column" },
 ];
+
+function LayoutPreview({ id }) {
+    if (id === "auto") {
+        return (
+            <div className="w-14 h-9 p-1 rounded-md border border-white/15 grid grid-cols-4 gap-0.5 bg-white/5">
+                <span className="rounded-[2px] bg-white/25" />
+                <span className="rounded-[2px] bg-white/25" />
+                <span className="rounded-[2px] bg-white/25" />
+                <span className="rounded-[2px] bg-white/25" />
+            </div>
+        );
+    }
+    if (id === "grid") {
+        return (
+            <div className="w-14 h-9 p-1 rounded-md border border-white/15 grid grid-cols-3 grid-rows-2 gap-0.5 bg-white/5">
+                <span className="rounded-[2px] bg-white/25" />
+                <span className="rounded-[2px] bg-white/25" />
+                <span className="rounded-[2px] bg-white/25" />
+                <span className="rounded-[2px] bg-white/25" />
+                <span className="rounded-[2px] bg-white/25" />
+                <span className="rounded-[2px] bg-white/25" />
+            </div>
+        );
+    }
+    if (id === "speaker") {
+        return (
+            <div className="w-14 h-9 p-1 rounded-md border border-white/15 flex flex-col gap-0.5 bg-white/5">
+                <span className="flex-1 rounded-[2px] bg-white/25" />
+                <div className="h-2 grid grid-cols-4 gap-0.5">
+                    <span className="rounded-[1px] bg-white/20" />
+                    <span className="rounded-[1px] bg-white/20" />
+                    <span className="rounded-[1px] bg-white/20" />
+                    <span className="rounded-[1px] bg-white/20" />
+                </div>
+            </div>
+        );
+    }
+    return (
+        <div className="w-14 h-9 p-1 rounded-md border border-white/15 flex gap-0.5 bg-white/5">
+            <span className="flex-1 rounded-[2px] bg-white/25" />
+            <div className="w-2.5 flex flex-col gap-0.5">
+                <span className="flex-1 rounded-[1px] bg-white/20" />
+                <span className="flex-1 rounded-[1px] bg-white/20" />
+                <span className="flex-1 rounded-[1px] bg-white/20" />
+            </div>
+        </div>
+    );
+}
+
+const TILES_PER_PAGE_OPTIONS = [4, 9, 16, 25];
+
+function ToggleRow({ icon, label, checked, onToggle }) {
+    return (
+        <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={checked}
+            onClick={onToggle}
+            className="w-full flex items-center gap-2.5 py-2 text-left text-sm text-[#e3e3e3] hover:text-white transition cursor-pointer"
+        >
+            <span className="text-slate-400 shrink-0">{icon}</span>
+            <span className="flex-1 min-w-0 truncate">{label}</span>
+            <span
+                className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition ${
+                    checked ? "bg-[#a8c7fa]" : "bg-[#444746]"
+                }`}
+            >
+                <span
+                    className={`absolute top-0.5 h-4 w-4 rounded-full shadow transition-all ${
+                        checked ? "left-4 bg-[#062e6f]" : "left-0.5 bg-white"
+                    }`}
+                />
+            </span>
+        </button>
+    );
+}
 
 const toggleButtonClass = (active) =>
     active
-        ? "bg-emerald-600 hover:bg-emerald-700 text-white"
-        : "bg-slate-800 hover:bg-slate-700 text-white";
+        ? "bg-[#a8c7fa] hover:bg-[#8ab4f8] text-[#062e6f]"
+        : "bg-[#333537] hover:bg-[#444746] text-[#e3e3e3]";
 
 const deviceButtonClass = (on) =>
     on
-        ? "bg-slate-800 hover:bg-slate-700 text-white"
-        : "bg-red-600 hover:bg-red-700 text-white";
+        ? "bg-[#333537] hover:bg-[#444746] text-[#e3e3e3]"
+        : "bg-[#ea4335] hover:bg-[#d93025] text-white";
 
-// Bottom control bar with the host tools menu (Task 9.10).
+// Bottom control bar with the host controls menu (Task 9.10).
 export default function ControlBar({
     micOn,
     cameraOn,
@@ -44,195 +132,339 @@ export default function ControlBar({
     onToggleAudio,
     onToggleScreen,
     onEndCall,
-    participantCount,
-    waitingCount,
-    participantsOpen,
-    onToggleParticipants,
     chatOpen,
     unreadCount,
     onToggleChat,
     isPrivileged,
     meetingSettings,
-    savingSettingKey,
-    onToggleSetting,
-    onCopyInvite,
-    onOpenMuteAll,
+    hostControlsOpen = false,
+    onToggleHostControls,
     onOpenSettings,
+    layout = "auto",
+    onChangeLayout,
+    tilesPerPage = 9,
+    onChangeTilesPerPage,
+    hideNoVideo = false,
+    onToggleHideNoVideo,
+    hideSelfView = false,
+    onToggleHideSelfView,
+    mirrorSelfView = true,
+    onToggleMirrorSelfView,
+    onMinimizeMeeting,
+    isFullscreen = false,
+    onToggleFullscreen,
 }) {
-    const [hostToolsOpen, setHostToolsOpen] = useState(false);
+    const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+    const [adjustViewOpen, setAdjustViewOpen] = useState(false);
+    const barRef = useRef(null);
+
+    useEffect(() => {
+        if (!layoutMenuOpen) return;
+        const onPointerDown = (e) => {
+            if (barRef.current && !barRef.current.contains(e.target)) {
+                setLayoutMenuOpen(false);
+            }
+        };
+        const onKeyDown = (e) => {
+            if (e.key === "Escape") {
+                setLayoutMenuOpen(false);
+            }
+        };
+        document.addEventListener("mousedown", onPointerDown);
+        document.addEventListener("keydown", onKeyDown);
+        return () => {
+            document.removeEventListener("mousedown", onPointerDown);
+            document.removeEventListener("keydown", onKeyDown);
+        };
+    }, [layoutMenuOpen]);
 
     return (
-        <div className="absolute bottom-6 left-1/2 transform -translate-x-1/2">
-            <div className="flex items-center gap-3 px-6 py-3 bg-slate-900/95 backdrop-blur-sm border border-slate-800 rounded-2xl shadow-2xl">
-                <button
-                    onClick={onToggleVideo}
-                    className={`p-4 rounded-xl transition ${deviceButtonClass(cameraOn)}`}
-                >
-                    {cameraOn ? <Video className="w-6 h-6" /> : <VideoOff className="w-6 h-6" />}
-                </button>
-
+        <div ref={barRef} className="relative z-30 shrink-0 flex items-center justify-center lg:justify-between gap-2 px-2 sm:px-5 py-2.5 sm:py-3 bg-[#131314]">
+            <div className="hidden lg:block flex-1" />
+            <div className="flex items-center gap-1.5 sm:gap-2.5 px-2 py-1.5 sm:px-3 sm:py-2 rounded-full bg-[#1f1f1f] border border-white/5 shadow-xl min-w-0">
                 <button
                     onClick={onToggleAudio}
-                    title={!micOn && !canUnmute ? "The host has disabled unmuting" : undefined}
-                    className={`p-4 rounded-xl transition ${deviceButtonClass(micOn)} ${!micOn && !canUnmute ? "opacity-50 cursor-not-allowed" : ""}`}
+                    aria-label={micOn ? "Mute" : "Unmute"}
+                    title={!micOn && !canUnmute ? "The host has disabled unmuting" : micOn ? "Turn off microphone" : "Turn on microphone"}
+                    className={`${ROUND_BUTTON_CLASS} ${deviceButtonClass(micOn)} ${!micOn && !canUnmute ? "opacity-50 cursor-not-allowed" : ""}`}
                 >
-                    {micOn ? <Mic className="w-6 h-6" /> : <MicOff className="w-6 h-6" />}
+                    {micOn ? <Mic className={ICON_CLASS} /> : <MicOff className={ICON_CLASS} />}
                 </button>
 
                 <button
-                    onClick={onEndCall}
-                    className="p-4 rounded-xl bg-red-600 hover:bg-red-700 text-white transition"
+                    onClick={onToggleVideo}
+                    aria-label={cameraOn ? "Turn off camera" : "Turn on camera"}
+                    title={cameraOn ? "Turn off camera" : "Turn on camera"}
+                    className={`${ROUND_BUTTON_CLASS} ${deviceButtonClass(cameraOn)}`}
                 >
-                    <PhoneOff className="w-6 h-6" />
+                    {cameraOn ? <Video className={ICON_CLASS} /> : <VideoOff className={ICON_CLASS} />}
                 </button>
 
                 {screenAvailable && (
                     <button
                         onClick={onToggleScreen}
-                        title={!screenSharing && !canShareScreen ? "The host has disabled screen sharing" : undefined}
-                        className={`p-4 rounded-xl transition ${toggleButtonClass(screenSharing)} ${!screenSharing && !canShareScreen ? "opacity-50 cursor-not-allowed" : ""}`}
+                        aria-label={screenSharing ? "Stop sharing" : "Share screen"}
+                        title={
+                            !screenSharing && !canShareScreen
+                                ? "The host has disabled screen sharing."
+                                : screenSharing
+                                    ? "Stop sharing"
+                                    : "Share screen"
+                        }
+                        className={`${ROUND_BUTTON_CLASS} ${toggleButtonClass(screenSharing)} ${!screenSharing && !canShareScreen ? "opacity-50 cursor-not-allowed" : ""}`}
                     >
-                        {screenSharing ? <MonitorUp className="w-6 h-6" /> : <MonitorX className="w-6 h-6" />}
+                        {screenSharing ? <MonitorX className={ICON_CLASS} /> : <MonitorUp className={ICON_CLASS} />}
                     </button>
                 )}
 
-                <button
-                    onClick={onToggleParticipants}
-                    aria-label="Participants"
-                    className={`relative p-4 rounded-xl transition ${toggleButtonClass(participantsOpen)}`}
-                >
-                    <Users className="w-6 h-6" />
-                    <span className="absolute -top-1 -right-1 min-w-5 h-5 px-1 bg-slate-700 border border-slate-600 rounded-full flex items-center justify-center text-[11px] font-semibold">
-                        {participantCount}
-                    </span>
-                    {isPrivileged && waitingCount > 0 && (
-                        <span
-                            aria-label={`${waitingCount} waiting`}
-                            className="absolute -top-1 -left-1 min-w-5 h-5 px-1 bg-amber-500 text-slate-950 rounded-full flex items-center justify-center text-[11px] font-bold shadow"
+                {onChangeLayout && (
+                    <div className="relative">
+                        <button
+                            onClick={() => setLayoutMenuOpen((prev) => !prev)}
+                            title="More options"
+                            aria-label="More options"
+                            aria-haspopup="menu"
+                            aria-expanded={layoutMenuOpen}
+                            className={`${ROUND_BUTTON_CLASS} w-9 sm:w-10 ${toggleButtonClass(layoutMenuOpen)}`}
                         >
-                            +{waitingCount}
-                        </span>
-                    )}
-                </button>
+                            <MoreVertical className={ICON_CLASS} />
+                        </button>
+                        {layoutMenuOpen && (
+                            <div
+                                role="menu"
+                                className="absolute bottom-full right-1/2 translate-x-1/2 mb-3 w-64 max-w-[calc(100vw-1rem)] py-1.5 px-1.5 rounded-xl bg-[#1f1f1f] border border-[#333537] shadow-2xl z-50 text-left"
+                            >
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                        setLayoutMenuOpen(false);
+                                        setAdjustViewOpen(true);
+                                    }}
+                                    className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left text-sm text-[#e3e3e3] hover:bg-[#333537] transition cursor-pointer"
+                                >
+                                    <LayoutGrid className="w-4 h-4 text-[#c4c7c5] shrink-0" />
+                                    Adjust view
+                                </button>
+                                {onToggleFullscreen && (
+                                    <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={() => {
+                                            setLayoutMenuOpen(false);
+                                            onToggleFullscreen();
+                                        }}
+                                        className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left text-sm text-[#e3e3e3] hover:bg-[#333537] transition cursor-pointer"
+                                    >
+                                        {isFullscreen
+                                            ? <Minimize2 className="w-4 h-4 text-[#c4c7c5] shrink-0" />
+                                            : <Maximize2 className="w-4 h-4 text-[#c4c7c5] shrink-0" />}
+                                        {isFullscreen ? "Exit full screen" : "Full screen"}
+                                    </button>
+                                )}
+                                {onMinimizeMeeting && (
+                                    <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={() => {
+                                            setLayoutMenuOpen(false);
+                                            onMinimizeMeeting();
+                                        }}
+                                        className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left text-sm text-[#e3e3e3] hover:bg-[#333537] transition cursor-pointer"
+                                    >
+                                        <PictureInPicture2 className="w-4 h-4 text-[#c4c7c5] shrink-0" />
+                                        Minimize meeting
+                                    </button>
+                                )}
+                                {onOpenSettings && (
+                                    <>
+                                        <div className="my-1.5 border-t border-[#333537]" />
+                                        <button
+                                            type="button"
+                                            role="menuitem"
+                                            onClick={() => {
+                                                setLayoutMenuOpen(false);
+                                                onOpenSettings();
+                                            }}
+                                            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left text-sm text-[#e3e3e3] hover:bg-[#333537] transition cursor-pointer"
+                                        >
+                                            <Settings className="w-4 h-4 text-[#c4c7c5] shrink-0" />
+                                            Settings
+                                        </button>
+                                    </>
+                                )}
+                            </div>
+                        )}
+                    </div>
+                )}
 
                 <button
-                    onClick={onToggleChat}
-                    className="relative p-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white transition"
+                    onClick={onEndCall}
+                    aria-label="Leave call"
+                    title="Leave call"
+                    className="h-10 sm:h-12 px-5 sm:px-6 rounded-full bg-[#ea4335] hover:bg-[#d93025] text-white flex items-center justify-center transition cursor-pointer shrink-0"
                 >
-                    <MessageSquare className="w-6 h-6" />
+                    <PhoneOff className={ICON_CLASS} />
+                </button>
+            </div>
+
+            <div className="flex items-center lg:flex-1 lg:justify-end">
+                <div className="flex items-center gap-0.5 sm:gap-1 px-1.5 py-1.5 sm:px-2 sm:py-2 rounded-full bg-[#1f1f1f] border border-white/5 shadow-xl">
+                <button
+                    onClick={onToggleChat}
+                    aria-label="Chat with everyone"
+                    title="Chat with everyone"
+                    className={`relative ${ROUND_BUTTON_CLASS} ${sideButtonClass(chatOpen)}`}
+                >
+                    <MessageSquare className={ICON_CLASS} />
                     {!chatOpen && unreadCount > 0 && (
-                        <span className="absolute -top-1 -right-1 w-6 h-6 bg-emerald-600 rounded-full flex items-center justify-center text-xs font-bold">
+                        <span className="absolute -top-0.5 -right-0.5 min-w-5 h-5 px-1 bg-emerald-600 rounded-full flex items-center justify-center text-[11px] font-bold text-white">
                             {unreadCount > 99 ? "99+" : unreadCount}
                         </span>
                     )}
                 </button>
 
                 {isPrivileged && (
-                    <div className="relative">
-                        <button
-                            onClick={() => setHostToolsOpen((prev) => !prev)}
-                            title="Host tools"
-                            aria-label="Host tools"
-                            aria-haspopup="menu"
-                            aria-expanded={hostToolsOpen}
-                            className={`relative p-4 rounded-xl transition ${toggleButtonClass(hostToolsOpen)}`}
-                        >
-                            <ShieldCheck className="w-6 h-6" />
-                            {meetingSettings.isLocked && (
-                                <span className="absolute -top-1 -right-1 w-5 h-5 bg-amber-500 rounded-full flex items-center justify-center">
-                                    <Lock className="w-3 h-3 text-slate-950" />
-                                </span>
-                            )}
-                        </button>
-                        {hostToolsOpen && (
-                            <div
-                                role="menu"
-                                className="absolute bottom-full right-0 mb-3 w-72 py-2 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl z-50"
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setLayoutMenuOpen(false);
+                            onToggleHostControls?.();
+                        }}
+                        title="Host controls"
+                        aria-label="Host controls"
+                        aria-pressed={hostControlsOpen}
+                        className={`relative ${ROUND_BUTTON_CLASS} ${sideButtonClass(hostControlsOpen)}`}
+                    >
+                        <Lock className={ICON_CLASS} />
+                        {meetingSettings.isLocked && (
+                            <span
+                                aria-label="Meeting locked"
+                                className="absolute bottom-1 right-1 w-2.5 h-2.5 bg-amber-400 rounded-full border-2 border-[#1f1f1f]"
+                            />
+                        )}
+                    </button>
+                )}
+                </div>
+            </div>
+
+            {adjustViewOpen && (
+                <div
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
+                    onClick={() => setAdjustViewOpen(false)}
+                >
+                    <div
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label="Adjust view"
+                        onClick={(e) => e.stopPropagation()}
+                        className="w-full max-w-sm rounded-2xl bg-[#1f1f1f] border border-[#333537] shadow-2xl p-5 text-left space-y-4"
+                    >
+                        <div className="flex items-start justify-between gap-3">
+                            <div>
+                                <h2 className="text-lg font-semibold text-white">Adjust view</h2>
+                                <p className="text-xs text-[#9aa0a6] mt-0.5">Selection is saved for future meetings</p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setAdjustViewOpen(false)}
+                                aria-label="Close"
+                                className="p-1.5 rounded-full text-[#c4c7c5] hover:bg-[#333537] hover:text-white transition cursor-pointer"
                             >
-                                <p className="px-4 pt-1 pb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                                    Host tools
-                                </p>
-                                <button
-                                    type="button"
-                                    role="menuitem"
-                                    onClick={() => {
-                                        setHostToolsOpen(false);
-                                        onCopyInvite();
-                                    }}
-                                    className="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-emerald-400 hover:bg-slate-800 transition cursor-pointer"
-                                >
-                                    Copy invite
-                                </button>
-                                <button
-                                    type="button"
-                                    role="menuitem"
-                                    disabled={Boolean(savingSettingKey)}
-                                    onClick={() => onToggleSetting("isLocked")}
-                                    className="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-slate-100 hover:bg-slate-800 transition cursor-pointer disabled:opacity-50"
-                                >
-                                    {meetingSettings.isLocked
-                                        ? <Unlock className="w-4 h-4 text-amber-400" />
-                                        : <Lock className="w-4 h-4 text-slate-300" />}
-                                    {meetingSettings.isLocked ? "Unlock meeting" : "Lock meeting"}
-                                </button>
-                                <button
-                                    type="button"
-                                    role="menuitem"
-                                    onClick={() => {
-                                        setHostToolsOpen(false);
-                                        onOpenMuteAll();
-                                    }}
-                                    className="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-slate-100 hover:bg-slate-800 transition cursor-pointer"
-                                >
-                                    <MicOff className="w-4 h-4 text-slate-300" />
-                                    Mute all
-                                </button>
-                                <div className="my-2 border-t border-slate-800" />
-                                <p className="px-4 pb-1 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                                    Let participants
-                                </p>
-                                {PARTICIPANT_PERMISSION_TOGGLES.map(({ key, label }) => {
-                                    const enabled = meetingSettings[key] !== false;
-                                    return (
-                                        <button
-                                            key={key}
-                                            type="button"
-                                            role="menuitemcheckbox"
-                                            aria-checked={enabled}
-                                            disabled={Boolean(savingSettingKey)}
-                                            onClick={() => onToggleSetting(key)}
-                                            className="w-full flex items-center justify-between gap-3 px-4 py-2.5 text-sm text-slate-100 hover:bg-slate-800 transition cursor-pointer disabled:opacity-50"
-                                        >
-                                            <span>{label}</span>
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        <div className="space-y-1.5" role="radiogroup" aria-label="Layout">
+                            {LAYOUT_OPTIONS.map(({ id, label, hint }) => {
+                                const active = layout === id;
+                                return (
+                                    <button
+                                        key={id}
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={active}
+                                        title={hint}
+                                        onClick={() => onChangeLayout?.(id)}
+                                        className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl transition cursor-pointer ${
+                                            active ? "bg-[#333537]/80" : "hover:bg-[#333537]/40"
+                                        }`}
+                                    >
+                                        <span className="flex items-center gap-3 min-w-0">
                                             <span
-                                                className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition ${
-                                                    enabled ? "bg-emerald-600" : "bg-slate-700"
+                                                className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                                    active ? "border-[#a8c7fa]" : "border-[#8e918f]"
                                                 }`}
                                             >
-                                                <span
-                                                    className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition ${
-                                                        enabled ? "left-4" : "left-0.5"
-                                                    }`}
-                                                />
+                                                {active && <span className="w-2.5 h-2.5 rounded-full bg-[#a8c7fa]" />}
                                             </span>
+                                            <span className="text-sm font-medium text-[#e3e3e3] truncate">{label}</span>
+                                        </span>
+                                        <LayoutPreview id={id} />
+                                    </button>
+                                );
+                            })}
+                        </div>
+
+                        {onChangeTilesPerPage && (
+                            <div className="pt-3 border-t border-[#333537] space-y-2">
+                                <div>
+                                    <p className="text-sm font-medium text-white">Tiles</p>
+                                    <p className="text-xs text-[#9aa0a6]">
+                                        Maximum tiles to display, depending on window size.
+                                    </p>
+                                </div>
+                                <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#131314]">
+                                    {TILES_PER_PAGE_OPTIONS.map((count) => (
+                                        <button
+                                            key={count}
+                                            type="button"
+                                            aria-pressed={tilesPerPage === count}
+                                            onClick={() => onChangeTilesPerPage(count)}
+                                            className={`py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                                                tilesPerPage === count
+                                                    ? "bg-[#a8c7fa] text-[#062e6f]"
+                                                    : "text-[#c4c7c5] hover:text-white hover:bg-[#282a2c]"
+                                            }`}
+                                        >
+                                            {count}
                                         </button>
-                                    );
-                                })}
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+
+                        {(onToggleHideNoVideo || onToggleHideSelfView || onToggleMirrorSelfView) && (
+                            <div className="pt-2 border-t border-[#333537] space-y-0.5">
+                                {onToggleHideNoVideo && (
+                                    <ToggleRow
+                                        icon={<VideoOff className="w-4 h-4" />}
+                                        label="Hide tiles without video"
+                                        checked={hideNoVideo}
+                                        onToggle={onToggleHideNoVideo}
+                                    />
+                                )}
+                                {onToggleHideSelfView && (
+                                    <ToggleRow
+                                        icon={<EyeOff className="w-4 h-4" />}
+                                        label="Hide self view"
+                                        checked={hideSelfView}
+                                        onToggle={onToggleHideSelfView}
+                                    />
+                                )}
+                                {onToggleMirrorSelfView && (
+                                    <ToggleRow
+                                        icon={<FlipHorizontal2 className="w-4 h-4" />}
+                                        label="Mirror my video"
+                                        checked={mirrorSelfView}
+                                        onToggle={onToggleMirrorSelfView}
+                                    />
+                                )}
                             </div>
                         )}
                     </div>
-                )}
-
-                {isPrivileged && (
-                    <button
-                        onClick={onOpenSettings}
-                        aria-label="Meeting settings"
-                        className="p-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white transition"
-                    >
-                        <Settings className="w-6 h-6" />
-                    </button>
-                )}
-            </div>
+                </div>
+            )}
         </div>
     );
 }

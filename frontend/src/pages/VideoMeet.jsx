@@ -6,9 +6,13 @@ import { getRoleChangeNotice } from '../components/RoleBadge';
 import { formatMeetingInvite } from '../utils/meetingInvite';
 import { MAX_CHAT_HISTORY, MAX_CHAT_LENGTH, validateDisplayName } from '../utils/meetingFormat';
 import {
+    applyScreenShareQuality,
+    classifyDisplayMediaError,
     classifyMediaError,
     createPlaceholderStream,
     isInsecureMediaContext,
+    isScreenShareSupported,
+    isSharingCurrentTab,
     isSpeakerSelectionSupported,
     loadSavedDevices,
     playArrivalChime,
@@ -18,11 +22,15 @@ import {
 } from '../utils/meetingMedia';
 import useMeetingSocket from '../hooks/useMeetingSocket';
 import usePeerConnections from '../hooks/usePeerConnections';
+import useActiveSpeaker from '../hooks/useActiveSpeaker';
 import PreJoinScreen from '../components/meeting/PreJoinScreen';
 import VideoStage from '../components/meeting/VideoStage';
 import ControlBar from '../components/meeting/ControlBar';
+import MeetingHeader from '../components/meeting/MeetingHeader';
 import ChatPanel from '../components/meeting/ChatPanel';
 import ParticipantPanel from '../components/meeting/ParticipantPanel';
+import HostControlsPanel from '../components/meeting/HostControlsPanel';
+import InCallSettingsModal from '../components/meeting/InCallSettingsModal';
 import { ConnectionLostScreen, WaitingRoomScreen } from '../components/meeting/MeetingStatusScreens';
 import {
     ConsentDialog,
@@ -30,7 +38,10 @@ import {
     HostLeaveDialog,
     MuteAllDialog,
     NoticeStack,
+    PresenterBanner,
     ReconnectingBanner,
+    ScreenShareBlockedDialog,
+    ScreenSharePreview,
     WaitingRoomAlert,
 } from '../components/meeting/MeetingDialogs';
 
@@ -44,6 +55,43 @@ const EMPTY_ROOM_STATE = {
     activePoll: null,
 };
 
+const LAYOUT_STORAGE_KEY = "looptalk_meeting_layout";
+const VALID_LAYOUTS = new Set(["auto", "grid", "speaker", "sidebar"]);
+const loadSavedLayout = () => {
+    try {
+        const saved = localStorage.getItem(LAYOUT_STORAGE_KEY);
+        return VALID_LAYOUTS.has(saved) ? saved : "auto";
+    } catch {
+        return "auto";
+    }
+};
+
+const TILES_PER_PAGE_STORAGE_KEY = "looptalk_tiles_per_page";
+const HIDE_NO_VIDEO_STORAGE_KEY = "looptalk_hide_no_video";
+const VALID_TILES_PER_PAGE = new Set([4, 9, 16, 25]);
+const loadSavedTilesPerPage = () => {
+    try {
+        const saved = Number(localStorage.getItem(TILES_PER_PAGE_STORAGE_KEY));
+        return VALID_TILES_PER_PAGE.has(saved) ? saved : 9;
+    } catch {
+        return 9;
+    }
+};
+const loadSavedHideNoVideo = () => {
+    try {
+        return localStorage.getItem(HIDE_NO_VIDEO_STORAGE_KEY) === "true";
+    } catch {
+        return false;
+    }
+};
+const saveLocal = (key, value) => {
+    try {
+        localStorage.setItem(key, String(value));
+    } catch {
+        // ignore storage errors (e.g. private browsing quota)
+    }
+};
+
 const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode = "", onJoinRejected }) => {
 
     const { userData, getAccessToken, updateMeetingSettings, endMeeting, getMeetingPassword } = useContext(AuthContext);
@@ -55,7 +103,10 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         handleSignal,
         handleUserJoined,
         shareStreamWithPeers,
+        addScreenStream,
+        removeScreenStream,
         removeRemoteVideo,
+        removeRemoteStream,
         resetRemoteVideos,
     } = usePeerConnections({ socketRef, socketIdRef });
 
@@ -63,6 +114,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const [meetingSettings, setMeetingSettings] = useState(initialPreview?.settings || {});
     const [hasMeetingPassword, setHasMeetingPassword] = useState(Boolean(initialPreview?.hasPassword));
     const [settingsOpen, setSettingsOpen] = useState(false);
+    const [inCallSettingsOpen, setInCallSettingsOpen] = useState(false);
     const [notices, setNotices] = useState([]);
 
     const currentUserId = userData?.id ? String(userData.id) : null;
@@ -83,12 +135,87 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const [guestFlags, setGuestFlags] = useState({});
     // Task 12.1 / 12.2 — Live mic, camera, screen-share status and avatars per participant.
     const [participantMediaStatus, setParticipantMediaStatus] = useState({});
+    const participantMediaStatusRef = useRef(participantMediaStatus);
+    participantMediaStatusRef.current = participantMediaStatus;
+    const { activeSpeakerId, speakingIds } = useActiveSpeaker({ videos, participantMediaStatus });
+    // Task 16.8 — Set on reconnect while our share is still live so we re-claim the sharer slot after rejoining.
+    const reclaimShareOnJoinRef = useRef(false);
     const [participantAvatars, setParticipantAvatars] = useState({});
     // Task P.2 — Live room state snapshot (activeSharer, spotlight, raisedHands, activePoll).
     const [roomState, setRoomState] = useState(EMPTY_ROOM_STATE);
     const roomStateRef = useRef(roomState);
     roomStateRef.current = roomState;
+    // Task 17.1 — Per-user layout preference ("auto" | "grid" | "speaker" | "sidebar"), persisted in localStorage.
+    const [layout, setLayout] = useState(loadSavedLayout);
+    const handleChangeLayout = (nextLayout) => {
+        if (!VALID_LAYOUTS.has(nextLayout)) return;
+        setLayout(nextLayout);
+        saveLocal(LAYOUT_STORAGE_KEY, nextLayout);
+    };
+    // Task 17.3 — Grid pagination preferences.
+    const [tilesPerPage, setTilesPerPage] = useState(loadSavedTilesPerPage);
+    const [hideNoVideo, setHideNoVideo] = useState(loadSavedHideNoVideo);
+    const handleChangeTilesPerPage = (count) => {
+        if (!VALID_TILES_PER_PAGE.has(count)) return;
+        setTilesPerPage(count);
+        saveLocal(TILES_PER_PAGE_STORAGE_KEY, count);
+    };
+    const handleToggleHideNoVideo = () => {
+        const next = !hideNoVideo;
+        setHideNoVideo(next);
+        saveLocal(HIDE_NO_VIDEO_STORAGE_KEY, next);
+    };
+    // Task 17.8 — Self-view options (local only; never turns off the outgoing camera).
+    const [hideSelfView, setHideSelfView] = useState(false);
+    const [mirrorSelfView, setMirrorSelfView] = useState(true);
+    const [meetingMinimized, setMeetingMinimized] = useState(false);
+    // Task 17.9 — Whole-meeting fullscreen toggle.
+    const meetingRootRef = useRef(null);
+    const [isMeetingFullscreen, setIsMeetingFullscreen] = useState(false);
+    useEffect(() => {
+        const onFsChange = () => setIsMeetingFullscreen(Boolean(document.fullscreenElement));
+        document.addEventListener("fullscreenchange", onFsChange);
+        return () => document.removeEventListener("fullscreenchange", onFsChange);
+    }, []);
+    const handleToggleMeetingFullscreen = async () => {
+        try {
+            if (document.fullscreenElement) {
+                await document.exitFullscreen();
+            } else if (meetingRootRef.current?.requestFullscreen) {
+                await meetingRootRef.current.requestFullscreen();
+            }
+        } catch {
+            // ignore browser fullscreen restrictions
+        }
+    };
+    // Task 17.7 — Per-viewer "Exit spotlight view" keyed by spotlight socketId + setAt so a new spotlight re-applies.
+    const [dismissedSpotlightKey, setDismissedSpotlightKey] = useState(null);
+    const currentSpotlightKey = roomState.spotlight?.socketId
+        ? `${roomState.spotlight.socketId}:${roomState.spotlight.setAt || 0}`
+        : null;
+    const spotlightDismissed = Boolean(currentSpotlightKey && dismissedSpotlightKey === currentSpotlightKey);
+
+    const handleSetSpotlight = (targetSocketId) => {
+        if (!isPrivileged || !socketRef.current) return;
+        emitHostAction("set-spotlight", { targetSocketId }, NO_PERMISSION);
+    };
+
+    const handleRemoveSpotlight = () => {
+        if (!isPrivileged || !socketRef.current) return;
+        emitHostAction("set-spotlight", { targetSocketId: null }, NO_PERMISSION);
+    };
+    const [pinnedTile, setPinnedTile] = useState(null);
+    const pinnedTileRef = useRef(null);
+    pinnedTileRef.current = pinnedTile;
+    const handleTogglePin = (video, isScreenShare = false) => {
+        if (!video) return;
+        const key = video.key || video.socketId;
+        setPinnedTile((cur) =>
+            cur?.key === key ? null : { key, socketId: video.socketId, isScreenShare: Boolean(isScreenShare) }
+        );
+    };
     const [showParticipants, setShowParticipants] = useState(false);
+    const [showHostControls, setShowHostControls] = useState(false);
     // Task 12.4 — Live search filter for the participant panel.
     const [participantSearch, setParticipantSearch] = useState("");
     // Task 8.2 / 8.3 — Waiting room queue, arrival alert, and live wait-duration clock (host & co-hosts only).
@@ -233,18 +360,26 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const [video, setVideo] = useState(false);
     const [audio, setAudio] = useState(false);
     const [screen, setScreen] = useState(false);
-    const mediaStateRef = useRef({ micOn: false, cameraOn: false, screenSharing: false });
+    // Task 16.2 / 16.4 — Keep the screen-share stream separate from the camera stream (`window.localStream`).
+    const screenStreamRef = useRef(null);
+    const [screenShareStream, setScreenShareStream] = useState(null);
+    const [screenStreamId, setScreenStreamId] = useState(null);
+    const [screenHasAudio, setScreenHasAudio] = useState(false);
+    const [isMirroringSelfTab, setIsMirroringSelfTab] = useState(false);
+    const mediaStateRef = useRef({ micOn: false, cameraOn: false, screenSharing: false, screenStreamId: null });
     mediaStateRef.current = {
         micOn: Boolean(audio),
         cameraOn: Boolean(video),
         screenSharing: Boolean(screen),
+        screenStreamId: screen ? screenStreamId : null,
     };
     const screenRef = useRef(false);
     screenRef.current = Boolean(screen);
     const [showModal, setModal] = useState(false);
     const showModalRef = useRef(showModal);
     showModalRef.current = showModal;
-    const [screenAvailable, setScreenAvailable] = useState();
+    const [screenAvailable, setScreenAvailable] = useState(() => isScreenShareSupported());
+    const [screenShareBlockedOpen, setScreenShareBlockedOpen] = useState(false);
     const [messages, setMessages] = useState([])
     // Task 13.7 — Per-user toggle to show/hide system messages in chat (shown by default).
     const [showSystemMessages, setShowSystemMessages] = useState(true);
@@ -351,6 +486,8 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const teardownCall = () => {
         clearReconnectTimer();
         hasJoinedRef.current = false;
+        reclaimShareOnJoinRef.current = false;
+        stopScreenShareRef.current?.({ notifyServer: false });
         closeAllPeerConnections();
         try {
             window.localStream?.getTracks().forEach(track => track.stop())
@@ -372,6 +509,10 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
             closeAllPeerConnections();
             try {
                 window.localStream?.getTracks().forEach(track => track.stop())
+            } catch { /* ignore */ }
+            try {
+                screenStreamRef.current?.getTracks().forEach(track => track.stop())
+                screenStreamRef.current = null;
             } catch { /* ignore */ }
         }
     }, [disconnectSocket, closeAllPeerConnections]);
@@ -698,20 +839,11 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         };
     }, []);
 
-    const getDislayMedia = () => {
-        if (screen) {
-            if (navigator.mediaDevices.getDisplayMedia) {
-                navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
-                    .then(getDislayMediaSuccess)
-                    .catch((e) => console.log(e))
-            }
-        }
-    }
-
     const getPermissions = async () => {
         if (isInsecureMediaContext()) {
             setVideoAvailable(false);
             setAudioAvailable(false);
+            setScreenAvailable(false);
             setPreviewCameraOn(false);
             setPreviewMicOn(false);
             setPreviewReady(true);
@@ -770,7 +902,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
 
             setVideoAvailable(hasVideo);
             setAudioAvailable(hasAudio);
-            setScreenAvailable(Boolean(navigator.mediaDevices.getDisplayMedia));
+            setScreenAvailable(isScreenShareSupported());
 
             // Task 11.7 — Initial pre-join defaults: meeting entry rules first (for non-host/co-host),
             // then the user's profile preferences (joinCameraOff / joinMuted).
@@ -925,7 +1057,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     };
 
     useEffect(() => {
-        if (video !== undefined && audio !== undefined && !screenRef.current) {
+        if (video !== undefined && audio !== undefined) {
             if (skipNextGetUserMediaRef.current) {
                 skipNextGetUserMediaRef.current = false;
                 return;
@@ -941,15 +1073,16 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         }
     }, [askForUsername]);
 
-    // Task 12.1 — Broadcast live mic, camera, and screen-share status whenever they change.
+    // Task 12.1 / 16.2 — Broadcast live mic, camera, and screen-share status (including stream id) whenever they change.
     useEffect(() => {
         if (askForUsername || !socketRef.current?.connected) return;
         socketRef.current.emit("media-status-update", {
             micOn: Boolean(audio),
             cameraOn: Boolean(video),
             screenSharing: Boolean(screen),
+            screenStreamId: screen ? screenStreamId : null,
         });
-    }, [audio, video, screen, askForUsername, socketRef]);
+    }, [audio, video, screen, screenStreamId, askForUsername, socketRef]);
 
     const getMedia = () => {
         // Task 11.7 — Carry pre-join tracks and on/off choices directly into the call
@@ -1053,15 +1186,33 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         }
     }
 
+    // Task 16.2 / 16.4 / 16.5 — Send the shared screen (and optional tab/system audio) alongside the camera.
     const getDislayMediaSuccess = (stream) => {
-        replaceLocalStream(stream)
+        screenStreamRef.current = stream;
+        const audioTracks = stream.getAudioTracks();
+        const hasLiveAudio = audioTracks.some((t) => t.readyState === "live" && t.enabled);
+        setScreenShareStream(stream);
+        setScreenStreamId(stream.id);
+        setScreenHasAudio(hasLiveAudio);
+        setIsMirroringSelfTab(isSharingCurrentTab(stream));
+        setScreen(true);
+        applyScreenShareQuality(stream);
+        addScreenStream(stream);
 
-        stream.getTracks().forEach(track => track.onended = () => {
-            setScreen(false)
-            fallBackToPlaceholderStream()
-            getUserMedia()
-        })
-    }
+        audioTracks.forEach((audioTrack) => {
+            audioTrack.onended = () => {
+                const stillLive = stream.getAudioTracks().some((t) => t.readyState === "live" && t.enabled);
+                setScreenHasAudio(stillLive);
+            };
+        });
+
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack) {
+            videoTrack.onended = () => {
+                stopScreenShareRef.current?.();
+            };
+        }
+    };
 
     const handleVideo = () => {
         setVideo(!video);
@@ -1075,19 +1226,122 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         setAudio(!audio)
     }
 
-    useEffect(() => {
-        if (screen !== undefined) {
-            getDislayMedia();
-        }
-    }, [screen])
+    // Task 16.1 — Verify screen-share permission with the server before opening the browser picker.
+    const checkScreenShareRight = () =>
+        new Promise((resolve) => {
+            if (!socketRef.current?.connected) {
+                resolve({ ok: false, code: "NOT_IN_MEETING", message: "You are not connected to this meeting." });
+                return;
+            }
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    resolve({ ok: false, code: "TIMEOUT", message: "Could not verify screen sharing permission. Please try again." });
+                }
+            }, 5000);
+            socketRef.current.emit("check-participant-right", "screenShare", (res) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(res || { ok: false });
+            });
+        });
 
-    const handleScreen = () => {
-        if (!screen && !canShareScreen) {
-            pushNotice("The host has disabled screen sharing.")
-            return
+    // Task 16.3 — Claim the single active-sharer slot on the server (first recorded wins; host/co-host may take over).
+    const requestScreenShareStart = ({ streamId, hasAudio, takeover }) =>
+        new Promise((resolve) => {
+            if (!socketRef.current?.connected) {
+                resolve({ ok: false, code: "NOT_IN_MEETING", message: "You are not connected to this meeting." });
+                return;
+            }
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    resolve({ ok: false, code: "TIMEOUT", message: "Could not start screen sharing. Please try again." });
+                }
+            }, 5000);
+            socketRef.current.emit("screen-share-start", { streamId, hasAudio, takeover }, (res) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(res || { ok: false });
+            });
+        });
+
+    const handleScreen = async () => {
+        if (screen) {
+            stopScreenShare();
+            return;
         }
-        setScreen(!screen);
-    }
+        if (!isScreenShareSupported()) {
+            setScreenAvailable(false);
+            return;
+        }
+        if (!canShareScreen) {
+            pushNotice("The host has disabled screen sharing.");
+            return;
+        }
+
+        // Task 16.3 — Enforce one active sharer before opening the picker.
+        let takeover = false;
+        const currentSharer = roomStateRef.current?.activeSharer;
+        if (currentSharer?.socketId && currentSharer.socketId !== socketIdRef.current) {
+            const sharerName =
+                participantsRef.current[currentSharer.socketId] ||
+                currentSharer.displayName ||
+                "Someone";
+            if (!isPrivileged) {
+                pushNotice(`${sharerName} is already sharing.`);
+                return;
+            }
+            if (!window.confirm(`Stop ${sharerName}'s share and share yours?`)) {
+                return;
+            }
+            takeover = true;
+        }
+
+        const rightCheck = await checkScreenShareRight();
+        if (!rightCheck?.ok) {
+            // The server emits "permission-denied" for disallowed rights; only show local notices for other errors.
+            if (rightCheck?.code === "NOT_IN_MEETING" || rightCheck?.code === "TIMEOUT") {
+                pushNotice(rightCheck.message);
+            }
+            return;
+        }
+
+        try {
+            const stream = await navigator.mediaDevices.getDisplayMedia({
+                video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } },
+                audio: true,
+            });
+            const startRes = await requestScreenShareStart({
+                streamId: stream.id,
+                hasAudio: stream.getAudioTracks().length > 0,
+                takeover,
+            });
+            if (!startRes?.ok) {
+                stream.getTracks().forEach((track) => track.stop());
+                if (startRes?.code === "ALREADY_SHARING" && startRes?.canTakeover) {
+                    const sharerName = startRes.sharerName || "Someone";
+                    pushNotice(`${sharerName} started sharing first. Click Share screen again to take over.`);
+                } else if (startRes?.message && startRes?.code !== "SCREEN_SHARE_DISABLED") {
+                    pushNotice(startRes.message);
+                }
+                return;
+            }
+            getDislayMediaSuccess(stream);
+        } catch (err) {
+            const kind = classifyDisplayMediaError(err);
+            if (kind === "cancelled") return;
+            if (kind === "denied") {
+                setScreenShareBlockedOpen(true);
+                return;
+            }
+            pushNotice("Could not start screen sharing. Please try again.");
+        }
+    };
 
     const handleRenameSelf = () => {
         if (!canRename) {
@@ -1238,6 +1492,10 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         };
 
         silenceAudioTracks(window.localStream);
+        if (payload?.muteScreenShareAudio) {
+            silenceAudioTracks(screenStreamRef.current);
+            setScreenHasAudio(false);
+        }
         if (localVideoref.current?.srcObject && localVideoref.current.srcObject !== window.localStream) {
             silenceAudioTracks(localVideoref.current.srcObject);
         }
@@ -1249,6 +1507,12 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const handleStopVideo = (targetSocketId) => {
         if (!isPrivileged || !socketRef.current) return;
         emitHostAction("stop-video", { targetSocketId }, NO_PERMISSION);
+    };
+
+    // Task 16.6 — Host/co-host stops another participant's screen share (co-hosts cannot stop the host).
+    const handleStopScreenShare = (targetSocketId) => {
+        if (!isPrivileged || !socketRef.current) return;
+        emitHostAction("stop-screen-share", { targetSocketId }, NO_PERMISSION);
     };
 
     // Task 9.3 — Host/co-host invites a participant to turn their camera on (never forced).
@@ -1273,20 +1537,18 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const applyForceStopVideo = (payload) => {
         pushNotice(payload?.message || "The host stopped your video.");
 
-        if (!screenRef.current) {
-            const stopVideoTracks = (stream) => {
-                if (!stream?.getVideoTracks) return;
-                stream.getVideoTracks().forEach((track) => {
-                    try {
-                        track.enabled = false;
-                        track.stop();
-                    } catch { /* ignore */ }
-                });
-            };
-            stopVideoTracks(window.localStream);
-            if (localVideoref.current?.srcObject && localVideoref.current.srcObject !== window.localStream) {
-                stopVideoTracks(localVideoref.current.srcObject);
-            }
+        const stopVideoTracks = (stream) => {
+            if (!stream?.getVideoTracks) return;
+            stream.getVideoTracks().forEach((track) => {
+                try {
+                    track.enabled = false;
+                    track.stop();
+                } catch { /* ignore */ }
+            });
+        };
+        stopVideoTracks(window.localStream);
+        if (localVideoref.current?.srcObject && localVideoref.current.srcObject !== window.localStream) {
+            stopVideoTracks(localVideoref.current.srcObject);
         }
 
         setVideo(false);
@@ -1378,14 +1640,30 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         }
     };
 
-    // Stopping tracks programmatically doesn't fire `onended`, so switch back to the camera here.
-    const stopScreenShare = () => {
-        try {
-            window.localStream.getTracks().forEach(track => track.stop())
-        } catch { /* ignore */ }
-        setScreen(false)
-        getUserMedia()
-    }
+    // Task 16.2 / 16.3 / 16.4 — Stop only the screen-share tracks and remove them from peers; camera stays untouched.
+    const stopScreenShare = ({ notifyServer = true } = {}) => {
+        const activeScreen = screenStreamRef.current;
+        screenStreamRef.current = null;
+        if (activeScreen) {
+            try {
+                activeScreen.getTracks().forEach((track) => {
+                    track.onended = null;
+                    track.stop();
+                });
+            } catch { /* ignore */ }
+        }
+        setScreenShareStream(null);
+        setScreenStreamId(null);
+        setScreenHasAudio(false);
+        setIsMirroringSelfTab(false);
+        setScreen(false);
+        removeScreenStream();
+        if (notifyServer && socketRef.current?.connected) {
+            socketRef.current.emit("screen-share-stop");
+        }
+    };
+    const stopScreenShareRef = useRef(stopScreenShare);
+    stopScreenShareRef.current = stopScreenShare;
 
     const applySettingsUpdate = (payload) => {
         if (!payload?.settings) return
@@ -1424,6 +1702,10 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         } catch { /* ignore */ }
         try {
             window.localStream?.getTracks().forEach(track => track.stop())
+        } catch { /* ignore */ }
+        try {
+            screenStreamRef.current?.getTracks().forEach(track => track.stop())
+            screenStreamRef.current = null;
         } catch { /* ignore */ }
         try {
             const tracks = localVideoref.current?.srcObject?.getTracks() || []
@@ -1853,6 +2135,12 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
 
         'chat-message': addMessage,
 
+        // Task 16.3 — Host/co-host took over screen sharing (or stopped our share).
+        'screen-share-stopped': (payload) => {
+            stopScreenShare({ notifyServer: false });
+            pushNotice(payload?.message || "Your screen share was stopped.");
+        },
+
         // Task P.2 — Receive live room state snapshot on join, reconnect, or state updates.
         'room-state': (snapshot) => {
             if (!snapshot || typeof snapshot !== "object") return;
@@ -1891,6 +2179,11 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
             if (id !== socketIdRef.current && departingName) {
                 queuePresenceNotice("left", departingName);
             }
+            // Task 17.6 — Clear local pin if the pinned person leaves.
+            if (pinnedTileRef.current?.socketId === id) {
+                setPinnedTile(null);
+                pushNotice(`${departingName || "Participant"} left, so they were unpinned.`);
+            }
             removeRemoteVideo(id)
             const withoutId = (prev) => {
                 const updated = { ...prev };
@@ -1919,6 +2212,9 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                 try {
                     socketRef.current?.disconnect()
                 } catch { /* ignore */ }
+                // Task 16.8 — The grace window is over, so release the screen track instead of leaving it live.
+                reclaimShareOnJoinRef.current = false
+                stopScreenShareRef.current?.({ notifyServer: false })
                 closeAllPeerConnections()
                 resetRemoteVideos()
             }, 30000)
@@ -1929,7 +2225,15 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
             if (isReconnect) {
                 clearReconnectTimer()
                 setReconnecting(false)
-                closeAllPeerConnections()
+                // Task 16.8 — The server cleared us as sharer when the socket dropped; keep a still-live share and re-claim it after rejoining.
+                const shareStillLive = Boolean(
+                    screenStreamRef.current?.getVideoTracks().some((t) => t.readyState === "live")
+                )
+                reclaimShareOnJoinRef.current = shareStillLive
+                if (!shareStillLive && screenStreamRef.current) {
+                    stopScreenShareRef.current?.({ notifyServer: false })
+                }
+                closeAllPeerConnections({ keepScreen: shareStillLive })
                 resetRemoteVideos()
             }
             const accessToken = await getJoinAccessToken()
@@ -1938,6 +2242,14 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
 
         'media-status-updated': ({ socketId, status } = {}) => {
             if (!socketId || !status) return;
+            // Task 16.8 — Drop the old screen tile right away so no frozen frame lingers while renegotiation catches up.
+            const prevScreenId = participantMediaStatusRef.current[socketId]?.screenStreamId;
+            if (prevScreenId && (!status.screenSharing || status.screenStreamId !== prevScreenId)) {
+                removeRemoteStream(socketId, prevScreenId);
+                if (pinnedTileRef.current?.isScreenShare && pinnedTileRef.current.socketId === socketId) {
+                    setPinnedTile(null);
+                }
+            }
             setParticipantMediaStatus((prev) => ({ ...prev, [socketId]: status }));
         },
 
@@ -1959,6 +2271,21 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
             }
             if (id === socketIdRef.current) {
                 socketRef.current.emit("media-status-update", mediaStateRef.current);
+                if (reclaimShareOnJoinRef.current) {
+                    reclaimShareOnJoinRef.current = false;
+                    const liveScreen = screenStreamRef.current;
+                    if (liveScreen) {
+                        requestScreenShareStart({
+                            streamId: liveScreen.id,
+                            hasAudio: liveScreen.getAudioTracks().length > 0,
+                            takeover: false,
+                        }).then((res) => {
+                            if (res?.ok || screenStreamRef.current !== liveScreen) return;
+                            stopScreenShareRef.current?.({ notifyServer: false });
+                            pushNotice("Your screen share ended while you were reconnecting.");
+                        });
+                    }
+                }
             } else {
                 const joinedName = allParticipants?.[id];
                 if (joinedName) {
@@ -2015,10 +2342,21 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const needsPassword = hasMeetingPassword && !isPrivileged && !activeInvitePasscode;
     const selfMediaStatus = { micOn: Boolean(audio), cameraOn: Boolean(video), screenSharing: Boolean(screen) };
     const participantCount = Math.max(1, Object.keys(participants).length);
+    const inCall = !askForUsername && !connectionLost && !waitingMessage;
 
     return (
-        <div className="min-h-screen bg-slate-950">
+        <div
+            ref={meetingRootRef}
+            className={`bg-slate-950 flex flex-col ${inCall ? "h-screen overflow-hidden" : "min-h-screen"}`}
+        >
             {reconnecting && <ReconnectingBanner />}
+            {!askForUsername && screen && (
+                <PresenterBanner
+                    hasAudio={screenHasAudio}
+                    isMirroringSelfTab={isMirroringSelfTab}
+                    onStop={() => stopScreenShare()}
+                />
+            )}
             {duplicateTabWarning && (
                 <DuplicateTabBanner
                     onLeave={handleEndCall}
@@ -2101,7 +2439,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                     onLeave={handleLeaveWaitingRoom}
                 />
             ) : (
-                <div className="relative min-h-screen">
+                <div className="relative flex-1 min-h-0 flex flex-col">
                     {showModal && (
                         <ChatPanel
                             messages={messages}
@@ -2151,7 +2489,12 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                             search={participantSearch}
                             onSearchChange={setParticipantSearch}
                             onClose={() => setShowParticipants(false)}
+                            spotlightSocketId={roomState.spotlight?.socketId || null}
                             onOpenMuteAll={openMuteAllModal}
+                            onCopyInvite={handleCopyMeetingInvite}
+                            meetingSettings={meetingSettings}
+                            savingSettingKey={savingSettingKey}
+                            onToggleSetting={handleToggleMeetingSetting}
                             onAdmitWaiting={handleAdmitWaiting}
                             onAdmitAllWaiting={handleAdmitAllWaiting}
                             onDenyWaiting={handleDenyWaiting}
@@ -2159,6 +2502,9 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                                 onMute: handleMuteParticipant,
                                 onAskToUnmute: handleAskToUnmute,
                                 onStopVideo: handleStopVideo,
+                                onStopScreenShare: handleStopScreenShare,
+                                onSetSpotlight: handleSetSpotlight,
+                                onRemoveSpotlight: handleRemoveSpotlight,
                                 onAskToStartVideo: handleAskToStartVideo,
                                 onRename: handleRenameParticipant,
                                 onToggleCoHost: handleToggleCoHost,
@@ -2169,7 +2515,38 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                         />
                     )}
 
-                    <div className="relative h-screen flex flex-col bg-slate-950">
+                    {isPrivileged && showHostControls && (
+                        <HostControlsPanel
+                            meetingSettings={meetingSettings}
+                            savingSettingKey={savingSettingKey}
+                            onToggleSetting={handleToggleMeetingSetting}
+                            onCopyInvite={handleCopyMeetingInvite}
+                            onOpenMuteAll={openMuteAllModal}
+                            onClose={() => setShowHostControls(false)}
+                        />
+                    )}
+
+                    <div className="relative flex-1 min-h-0 flex flex-col bg-[#131314]">
+                        <MeetingHeader
+                            meetingCode={meetingCode}
+                            title={initialPreview?.title}
+                            participantCount={participantCount}
+                            previewPeople={Object.entries(participants).map(([id, name]) => ({
+                                id,
+                                name,
+                                avatar: id === socketIdRef.current ? userData?.avatar : participantAvatars[id],
+                            }))}
+                            waitingCount={isPrivileged ? waitingList.length : 0}
+                            participantsOpen={showParticipants}
+                            onCopyInvite={handleCopyMeetingInvite}
+                            onToggleParticipants={() => {
+                                setShowParticipants((prev) => !prev);
+                                if (!showParticipants) {
+                                    setModal(false);
+                                    setShowHostControls(false);
+                                }
+                            }}
+                        />
                         <VideoStage
                             videos={videos}
                             participants={participants}
@@ -2179,6 +2556,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                             guestFlags={guestFlags}
                             localVideoRef={localVideoref}
                             self={{
+                                id: socketIdRef.current,
                                 name: username,
                                 avatar: userData?.avatar,
                                 role: myRole,
@@ -2187,7 +2565,32 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                             }}
                             canRename={canRename}
                             onRenameSelf={handleRenameSelf}
+                            isPrivileged={isPrivileged}
+                            isHost={isHost}
+                            onStopScreenShare={handleStopScreenShare}
+                            layout={layout}
+                            activeSpeakerId={activeSpeakerId}
+                            speakingIds={speakingIds}
+                            tilesPerPage={tilesPerPage}
+                            hideNoVideo={hideNoVideo}
+                            pinnedKey={pinnedTile?.key || null}
+                            onTogglePin={handleTogglePin}
+                            spotlightSocketId={roomState.spotlight?.socketId || null}
+                            spotlightDismissed={spotlightDismissed}
+                            onExitSpotlight={() => setDismissedSpotlightKey(currentSpotlightKey)}
+                            onSetSpotlight={handleSetSpotlight}
+                            onRemoveSpotlight={handleRemoveSpotlight}
+                            hideSelfView={hideSelfView}
+                            onShowSelfView={() => setHideSelfView(false)}
+                            mirrorSelfView={mirrorSelfView}
+                            onHideSelfView={() => setHideSelfView(true)}
+                            onToggleMirrorSelfView={() => setMirrorSelfView((prev) => !prev)}
+                            minimized={meetingMinimized}
+                            onRestoreMinimized={() => setMeetingMinimized(false)}
+                            panelOpen={showParticipants || showModal || (isPrivileged && showHostControls)}
                         />
+
+                        {screen && <ScreenSharePreview stream={screenShareStream} />}
 
                         <ControlBar
                             micOn={Boolean(audio)}
@@ -2200,27 +2603,38 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                             onToggleAudio={handleAudio}
                             onToggleScreen={handleScreen}
                             onEndCall={handleEndCall}
-                            participantCount={participantCount}
-                            waitingCount={waitingList.length}
-                            participantsOpen={showParticipants}
-                            onToggleParticipants={() => {
-                                setShowParticipants((prev) => !prev);
-                                if (!showParticipants) setModal(false);
-                            }}
                             chatOpen={showModal}
                             unreadCount={newMessages}
                             onToggleChat={() => {
                                 setModal(!showModal);
                                 setShowParticipants(false);
+                                setShowHostControls(false);
                                 setNewMessages(0);
                             }}
+                            layout={layout}
+                            onChangeLayout={handleChangeLayout}
+                            tilesPerPage={tilesPerPage}
+                            onChangeTilesPerPage={handleChangeTilesPerPage}
+                            hideNoVideo={hideNoVideo}
+                            onToggleHideNoVideo={handleToggleHideNoVideo}
+                            hideSelfView={hideSelfView}
+                            onToggleHideSelfView={() => setHideSelfView((prev) => !prev)}
+                            mirrorSelfView={mirrorSelfView}
+                            onToggleMirrorSelfView={() => setMirrorSelfView((prev) => !prev)}
+                            onMinimizeMeeting={() => setMeetingMinimized((prev) => !prev)}
+                            isFullscreen={isMeetingFullscreen}
+                            onToggleFullscreen={handleToggleMeetingFullscreen}
                             isPrivileged={isPrivileged}
                             meetingSettings={meetingSettings}
-                            savingSettingKey={savingSettingKey}
-                            onToggleSetting={handleToggleMeetingSetting}
-                            onCopyInvite={handleCopyMeetingInvite}
-                            onOpenMuteAll={openMuteAllModal}
-                            onOpenSettings={() => setSettingsOpen(true)}
+                            hostControlsOpen={showHostControls}
+                            onToggleHostControls={() => {
+                                setShowHostControls((prev) => !prev);
+                                if (!showHostControls) {
+                                    setModal(false);
+                                    setShowParticipants(false);
+                                }
+                            }}
+                            onOpenSettings={() => setInCallSettingsOpen(true)}
                         />
                     </div>
                 </div>
@@ -2280,6 +2694,10 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                 />
             )}
 
+            {screenShareBlockedOpen && (
+                <ScreenShareBlockedDialog onClose={() => setScreenShareBlockedOpen(false)} />
+            )}
+
             {isPrivileged && muteAllModalOpen && (
                 <MuteAllDialog
                     preventUnmute={muteAllPreventUnmute}
@@ -2288,6 +2706,31 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                     onClose={() => setMuteAllModalOpen(false)}
                 />
             )}
+
+            <InCallSettingsModal
+                isOpen={inCallSettingsOpen}
+                onClose={() => setInCallSettingsOpen(false)}
+                isPrivileged={isPrivileged}
+                meetingSettings={meetingSettings}
+                savingSettingKey={savingSettingKey}
+                onToggleSetting={handleToggleMeetingSetting}
+                mirrorSelfView={mirrorSelfView}
+                onToggleMirrorSelfView={() => setMirrorSelfView((prev) => !prev)}
+                devices={{
+                    cameras,
+                    microphones,
+                    speakers,
+                    selectedCameraId,
+                    selectedMicId,
+                    selectedSpeakerId,
+                    onSelectCamera: handleSelectCamera,
+                    onSelectMic: handleSelectMic,
+                    onSelectSpeaker: handleSelectSpeaker,
+                    speakerSelectionSupported,
+                    testingSpeaker,
+                    onTestSpeaker: handleTestSpeaker,
+                }}
+            />
 
             {isPrivileged && (
                 <MeetingSettingsPanel
