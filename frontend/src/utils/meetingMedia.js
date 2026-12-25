@@ -52,6 +52,113 @@ export const isSpeakerSelectionSupported = () =>
     typeof HTMLMediaElement !== "undefined" &&
     typeof HTMLMediaElement.prototype.setSinkId === "function";
 
+// Task 16.1 — Screen sharing requires getDisplayMedia (unsupported on most mobile browsers).
+export const isScreenShareSupported = () =>
+    typeof navigator !== "undefined" &&
+    typeof navigator.mediaDevices?.getDisplayMedia === "function";
+
+// Task 16.4 — Detect when the presenter picked the current LoopTalk browser tab.
+export const isSharingCurrentTab = (stream) => {
+    const track = stream?.getVideoTracks?.()[0];
+    if (!track) return false;
+    const surface = track.getSettings?.()?.displaySurface;
+    if (surface !== "browser") return false;
+    const label = String(track.label || "").toLowerCase();
+    const title = typeof document !== "undefined" ? String(document.title || "").trim().toLowerCase() : "";
+    const host = typeof window !== "undefined" ? String(window.location.host || "").trim().toLowerCase() : "";
+    return Boolean((title && label.includes(title)) || (host && label.includes(host)));
+};
+
+// Task 16.1 — Distinguish cancelling the browser picker from blocked screen-share permission.
+export const classifyDisplayMediaError = (err) => {
+    const name = err?.name || "";
+    const msg = String(err?.message || "");
+    if (name === "AbortError") return "cancelled";
+    if (name === "SecurityError") return "denied";
+    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        if (/system|policy|disallowed|blocked/i.test(msg)) return "denied";
+        if (msg === "Permission denied" || /user|cancel/i.test(msg)) return "cancelled";
+        return "denied";
+    }
+    return "other";
+};
+
+// Task 16.9 — Tune screen-share contentHint and frame rate:
+// Keep "detail" so text and UI stay sharp; allow 30 fps for browser tabs with audio and 15 fps for static screens/docs.
+export const applyScreenShareQuality = (stream) => {
+    const videoTrack = stream?.getVideoTracks?.()[0];
+    if (!videoTrack) return;
+    const settings = videoTrack.getSettings?.() || {};
+    const isVideoTab = settings.displaySurface === "browser" && (stream.getAudioTracks?.().length || 0) > 0;
+    const maxFps = isVideoTab ? 30 : 15;
+
+    try {
+        if ("contentHint" in videoTrack) {
+            videoTrack.contentHint = "detail";
+        }
+    } catch {
+        // ignore unsupported contentHint
+    }
+
+    if (typeof videoTrack.applyConstraints === "function") {
+        videoTrack.applyConstraints({ frameRate: { ideal: maxFps, max: maxFps } }).catch(() => {});
+    }
+};
+
+// Task 16.9 — Prefer VP9 then H.264 over VP8 on the screen-share video transceiver for sharper text & video.
+export const preferHighQualityScreenCodec = (pc, senders) => {
+    if (!pc || !Array.isArray(senders) || typeof RTCRtpSender?.getCapabilities !== "function") return;
+    const videoSender = senders.find((s) => s?.track?.kind === "video");
+    if (!videoSender) return;
+    const transceiver = pc.getTransceivers?.().find((t) => t.sender === videoSender);
+    if (!transceiver || typeof transceiver.setCodecPreferences !== "function") return;
+
+    try {
+        const capabilities = RTCRtpSender.getCapabilities("video");
+        const codecs = capabilities?.codecs || [];
+        if (codecs.length === 0) return;
+
+        const rank = (mime) => {
+            const m = String(mime || "").toLowerCase();
+            if (m === "video/vp9") return 0;
+            if (m === "video/h264") return 1;
+            return 2;
+        };
+        const sorted = [...codecs].sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+        transceiver.setCodecPreferences(sorted);
+    } catch {
+        // ignore if browser rejects codec preference reordering
+    }
+};
+
+// Task 16.9 — Keep full resolution (scaleResolutionDownBy: 1, maintain-resolution) and only cap bitrate in 4+ peer mesh calls.
+export const applyScreenSenderBitrate = (senders, peerCount = 1) => {
+    if (!Array.isArray(senders) || senders.length === 0) return;
+
+    senders.forEach((sender) => {
+        if (!sender || sender.track?.kind !== "video" || typeof sender.getParameters !== "function") return;
+        const maxBitrate = peerCount >= 6 ? 1_800_000 : peerCount >= 4 ? 2_500_000 : undefined;
+
+        try {
+            const params = sender.getParameters();
+            if (!params.encodings || params.encodings.length === 0) {
+                params.encodings = [{}];
+            }
+            const nextEncoding = { ...params.encodings[0], scaleResolutionDownBy: 1 };
+            if (maxBitrate) {
+                nextEncoding.maxBitrate = maxBitrate;
+            } else {
+                delete nextEncoding.maxBitrate;
+            }
+            params.encodings[0] = nextEncoding;
+            params.degradationPreference = "maintain-resolution";
+            sender.setParameters(params).catch(() => {});
+        } catch {
+            // ignore if sender is closed or browser rejects parameter update
+        }
+    });
+};
+
 // A remembered device that was unplugged falls back to the default device (`fellBack: true`).
 const requestDeviceStream = async (kind, deviceId) => {
     if (deviceId) {

@@ -42,3 +42,22 @@ export const initialsOf = (name) => {
     if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
     return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 };
+
+// Subtle Meet-style radial gradient tints for camera-off tiles, picked deterministically per participant.
+const TILE_TINTS = [
+    { bg: "radial-gradient(circle at 50% 45%, #476085 0%, #24344d 100%)", avatar: "#3b5275" },
+    { bg: "radial-gradient(circle at 50% 45%, #552899 0%, #341663 100%)", avatar: "#6b38b8" },
+    { bg: "radial-gradient(circle at 50% 45%, #73603e 0%, #473b24 100%)", avatar: "#8c754d" },
+    { bg: "radial-gradient(circle at 50% 45%, #2d6a6a 0%, #193e3e 100%)", avatar: "#398282" },
+    { bg: "radial-gradient(circle at 50% 45%, #7a3e54 0%, #4a2231 100%)", avatar: "#944d67" },
+    { bg: "radial-gradient(circle at 50% 45%, #3d5c3a 0%, #233821 100%)", avatar: "#4e754a" },
+];
+
+export const tileTintOf = (seed) => {
+    const str = String(seed || "participant");
+    let hash = 0;
+    for (let i = 0; i < str.length; i += 1) {
+        hash = (hash * 31 + str.charCodeAt(i)) >>> 0;
+    }
+    return TILE_TINTS[hash % TILE_TINTS.length];
+};

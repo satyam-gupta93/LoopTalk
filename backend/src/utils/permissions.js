@@ -9,6 +9,8 @@ export const ACTIONS = Object.freeze({
   // Host and co-host actions
   MUTE_PARTICIPANT: "mute-participant",
   STOP_VIDEO: "stop-video",
+  STOP_SCREEN_SHARE: "stop-screen-share",
+  SPOTLIGHT_PARTICIPANT: "spotlight-participant",
   REMOVE_PARTICIPANT: "remove-participant",
   BAN_PARTICIPANT: "ban-participant",
   LOCK_MEETING: "lock-meeting",
@@ -35,6 +37,8 @@ const HOST_ONLY_ACTIONS = new Set([
 const PRIVILEGED_ACTIONS = new Set([
   ACTIONS.MUTE_PARTICIPANT,
   ACTIONS.STOP_VIDEO,
+  ACTIONS.STOP_SCREEN_SHARE,
+  ACTIONS.SPOTLIGHT_PARTICIPANT,
   ACTIONS.REMOVE_PARTICIPANT,
   ACTIONS.BAN_PARTICIPANT,
   ACTIONS.LOCK_MEETING,
@@ -65,9 +69,11 @@ export const canPerformAction = ({
     if (targetRole === ROLES.HOST) return false;
   }
 
-  // Co-hosts cannot mute or turn off the host's video.
+  // Co-hosts cannot mute, turn off video, or stop screen share for the host.
   if (
-    (action === ACTIONS.MUTE_PARTICIPANT || action === ACTIONS.STOP_VIDEO) &&
+    (action === ACTIONS.MUTE_PARTICIPANT ||
+      action === ACTIONS.STOP_VIDEO ||
+      action === ACTIONS.STOP_SCREEN_SHARE) &&
     actorRole === ROLES.COHOST &&
     targetRole === ROLES.HOST
   ) {
