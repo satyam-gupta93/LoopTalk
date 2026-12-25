@@ -4,8 +4,22 @@ import { MEETING_CODE_REGEX } from "./meetingCode.js";
 import { verifyAccessToken } from "./session.js";
 import { verifyGuestPass } from "./guestPass.js";
 import { resolveRole, isPrivilegedRole } from "./roles.js";
+import { verifyPasscodeInviteToken } from "./meetingPasswordCrypto.js";
 
 const idOf = (value) => (value?._id ? value._id.toString() : value?.toString() || null);
+
+// Task 10.4 — Wrong-password attempt limiting: 5 wrong attempts in 10 minutes blocks for 10 minutes.
+const PASSWORD_WINDOW_MS = 10 * 60 * 1000;
+const PASSWORD_LOCKOUT_MS = 10 * 60 * 1000;
+const PASSWORD_MAX_ATTEMPTS = 5;
+const passwordAttempts = new Map(); // `${code}:${actorKey}` -> { timestamps: number[], blockedUntil: number }
+
+const formatPasswordCountdown = (ms) => {
+  const totalSec = Math.max(1, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+};
 
 /**
  * Task 6.2 — Ordered join checks.
@@ -23,6 +37,7 @@ export const runOrderedJoinChecks = async ({
   accessToken = null,
   guestPass = null,
   password = "",
+  invitePasscode = "",
   reconnectGraceEntry = null,
   wasAdmitted = false,
 }) => {
@@ -33,7 +48,7 @@ export const runOrderedJoinChecks = async ({
 
   // (1) Meeting exists
   const meeting = await Meeting.findOne({ code: normalizedCode })
-    .select("+passwordHash code status hostId creatorId hostManuallyTransferred coHostIds coHostGuestIds bannedUserIds bannedGuestIds settings");
+    .select("+passwordHash code status hostId creatorId hostManuallyTransferred coHostIds coHostGuestIds removedUserIds removedGuestIds bannedUserIds bannedGuestIds settings");
   if (!meeting) {
     return { ok: false, code: "NOT_FOUND", message: "Meeting not found" };
   }
@@ -100,6 +115,22 @@ export const runOrderedJoinChecks = async ({
     };
   }
 
+  // Task 9.4 — Removed users cannot rejoin or reconnect unless the host allows them again.
+  if (userId && (meeting.removedUserIds || []).some((id) => idOf(id) === userId)) {
+    return {
+      ok: false,
+      code: "REMOVED",
+      message: "You were removed by the host.",
+    };
+  }
+  if (guest && (meeting.removedGuestIds || []).includes(guest.guestId)) {
+    return {
+      ok: false,
+      code: "REMOVED",
+      message: "You were removed by the host.",
+    };
+  }
+
   // Task 6.5 — Reconnecting within 30s bypasses lock, password, and waiting room.
   if (reconnectGraceEntry) {
     return {
@@ -112,28 +143,80 @@ export const runOrderedJoinChecks = async ({
     };
   }
 
-  // (4) Not locked (host and co-hosts bypass)
-  if (meeting.settings?.isLocked && !isPrivileged) {
-    return { ok: false, code: "MEETING_LOCKED", message: "This meeting is locked" };
+  // (4) Not locked (host, co-hosts, and people already admitted from the waiting room bypass)
+  if (meeting.settings?.isLocked && !isPrivileged && !wasAdmitted) {
+    return { ok: false, code: "MEETING_LOCKED", message: "This meeting is locked." };
   }
 
-  // (5) Password correct when required (host and co-hosts bypass)
+  // (5) Password correct when required (host and co-hosts bypass and are never blocked by it)
   if (meeting.passwordHash && !isPrivileged) {
-    const trimmedPassword = typeof password === "string" ? password.trim() : "";
-    if (!trimmedPassword) {
+    const actorKey = userId
+      ? `user:${userId}`
+      : guest?.guestId
+        ? `guest:${guest.guestId}`
+        : "anon";
+    const attemptKey = `${normalizedCode}:${actorKey}`;
+    const now = Date.now();
+    const record = passwordAttempts.get(attemptKey);
+
+    if (record?.blockedUntil && record.blockedUntil > now) {
+      const retryAfterMs = record.blockedUntil - now;
       return {
         ok: false,
-        code: "PASSWORD_REQUIRED",
-        message: "Please enter the meeting password.",
+        code: "PASSWORD_RATE_LIMITED",
+        retryAfterMs,
+        message: `Too many attempts. Try again in ${formatPasswordCountdown(retryAfterMs)}.`,
       };
     }
-    const matches = await bcrypt.compare(trimmedPassword, meeting.passwordHash);
-    if (!matches) {
-      return {
-        ok: false,
-        code: "INCORRECT_PASSWORD",
-        message: "Incorrect password.",
-      };
+
+    const trimmedPassword = typeof password === "string" ? password.trim() : "";
+    const trimmedInvitePasscode = typeof invitePasscode === "string" ? invitePasscode.trim() : "";
+
+    // Task 10.5 — Passcode invite link bypasses manual password entry when valid,
+    // and fails immediately if the password was changed or the token was tampered with.
+    if (!trimmedPassword && trimmedInvitePasscode) {
+      if (verifyPasscodeInviteToken(trimmedInvitePasscode, normalizedCode, meeting.passwordHash)) {
+        passwordAttempts.delete(attemptKey);
+      } else {
+        return {
+          ok: false,
+          code: "INVITE_PASSCODE_INVALID",
+          message: "This invite link is no longer valid. Ask the host for the new password.",
+        };
+      }
+    } else {
+      if (!trimmedPassword) {
+        return {
+          ok: false,
+          code: "PASSWORD_REQUIRED",
+          message: "Please enter the meeting password.",
+        };
+      }
+      const matches = await bcrypt.compare(trimmedPassword, meeting.passwordHash);
+      if (!matches) {
+        const recent = (record?.timestamps || []).filter((ts) => now - ts < PASSWORD_WINDOW_MS);
+        recent.push(now);
+        if (recent.length >= PASSWORD_MAX_ATTEMPTS) {
+          passwordAttempts.set(attemptKey, {
+            timestamps: [],
+            blockedUntil: now + PASSWORD_LOCKOUT_MS,
+          });
+          return {
+            ok: false,
+            code: "PASSWORD_RATE_LIMITED",
+            retryAfterMs: PASSWORD_LOCKOUT_MS,
+            message: `Too many attempts. Try again in ${formatPasswordCountdown(PASSWORD_LOCKOUT_MS)}.`,
+          };
+        }
+        passwordAttempts.set(attemptKey, { timestamps: recent, blockedUntil: 0 });
+        return {
+          ok: false,
+          code: "INCORRECT_PASSWORD",
+          message: "Incorrect password.",
+        };
+      }
+      // Correct entry clears any prior failed attempts.
+      passwordAttempts.delete(attemptKey);
     }
   }
 

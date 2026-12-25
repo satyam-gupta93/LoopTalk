@@ -580,6 +580,14 @@ export const AuthProvider = ({ children }) => {
         return request.data;
     };
 
+    const getMeetingPassword = async (code) => {
+        const request = await authRequest({
+            method: "get",
+            url: `${server}/api/meetings/${encodeURIComponent(code)}/password`,
+        });
+        return request.data;
+    };
+
     const getMeetingHistory = async (params = {}) => {
         const request = await authRequest({
             method: "get",
@@ -653,6 +661,7 @@ export const AuthProvider = ({ children }) => {
                 endMeeting,
                 restartMeeting,
                 updateMeetingSettings,
+                getMeetingPassword,
                 getMeetingHistory,
                 hideMeetingFromHistory,
                 getMeetingAttendance,

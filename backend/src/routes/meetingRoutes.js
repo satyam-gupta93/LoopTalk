@@ -10,6 +10,7 @@ import {
   endMeeting,
   restartMeeting,
   updateMeetingSettings,
+  getMeetingPassword,
 } from "../controllers/meetingController.js";
 
 const MeetingRouter = Router();
@@ -33,6 +34,9 @@ MeetingRouter.post("/:code/restart", requireAuth, restartMeeting);
 
 // Task 5.6 — Host & co-hosts update settings before or during the meeting.
 MeetingRouter.patch("/:code/settings", requireAuth, updateMeetingSettings);
+
+// Task 10.2 — Host & co-hosts view the current meeting password.
+MeetingRouter.get("/:code/password", requireAuth, getMeetingPassword);
 
 // Task 5.9 — Host-only attendance report.
 MeetingRouter.get("/:code/attendance", requireAuth, getMeetingAttendance);
