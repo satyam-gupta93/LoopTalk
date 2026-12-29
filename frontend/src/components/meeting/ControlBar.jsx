@@ -15,11 +15,16 @@ import {
     Minimize2,
     EyeOff,
     FlipHorizontal2,
+    Hand,
     MoreVertical,
     PictureInPicture2,
+    Smile,
+    Grid3x3,
     X,
 } from "lucide-react";
+import { ReactionPicker } from "./Reactions";
 
+const REACTIONS_OFF_TEXT = "The host has disabled reactions.";
 const ICON_CLASS = "w-5 h-5";
 const ROUND_BUTTON_CLASS =
     "h-10 w-10 sm:h-12 sm:w-12 rounded-full flex items-center justify-center transition cursor-pointer shrink-0";
@@ -120,6 +125,14 @@ const deviceButtonClass = (on) =>
         ? "bg-[#333537] hover:bg-[#444746] text-[#e3e3e3]"
         : "bg-[#ea4335] hover:bg-[#d93025] text-white";
 
+// Task 20.2 — Dot shown until this person has voted on the active poll.
+const PollBadge = ({ className = "" }) => (
+    <span
+        aria-hidden="true"
+        className={`absolute top-0.5 right-0.5 w-3 h-3 rounded-full bg-[#a8c7fa] border-2 border-[#1f1f1f] ${className}`}
+    />
+);
+
 // Bottom control bar with the host controls menu (Task 9.10).
 export default function ControlBar({
     micOn,
@@ -131,6 +144,10 @@ export default function ControlBar({
     onToggleVideo,
     onToggleAudio,
     onToggleScreen,
+    handRaised = false,
+    onToggleHand,
+    canReact = true,
+    onReact,
     onEndCall,
     chatOpen,
     unreadCount,
@@ -139,6 +156,9 @@ export default function ControlBar({
     meetingSettings,
     hostControlsOpen = false,
     onToggleHostControls,
+    meetingToolsOpen = false,
+    onToggleMeetingTools,
+    pollNeedsVote = false,
     onOpenSettings,
     layout = "auto",
     onChangeLayout,
@@ -146,6 +166,8 @@ export default function ControlBar({
     onChangeTilesPerPage,
     hideNoVideo = false,
     onToggleHideNoVideo,
+    hideReactions = false,
+    onToggleHideReactions,
     hideSelfView = false,
     onToggleHideSelfView,
     mirrorSelfView = true,
@@ -178,10 +200,28 @@ export default function ControlBar({
         };
     }, [layoutMenuOpen]);
 
+    const [reactionsOpen, setReactionsOpen] = useState(false);
+    const reactionsRef = useRef(null);
+    useEffect(() => {
+        if (!reactionsOpen) return;
+        const onPointerDown = (e) => {
+            if (!reactionsRef.current?.contains(e.target)) setReactionsOpen(false);
+        };
+        const onKeyDown = (e) => {
+            if (e.key === "Escape") setReactionsOpen(false);
+        };
+        document.addEventListener("mousedown", onPointerDown);
+        document.addEventListener("keydown", onKeyDown);
+        return () => {
+            document.removeEventListener("mousedown", onPointerDown);
+            document.removeEventListener("keydown", onKeyDown);
+        };
+    }, [reactionsOpen]);
+
     return (
         <div ref={barRef} className="relative z-30 shrink-0 flex items-center justify-center lg:justify-between gap-2 px-2 sm:px-5 py-2.5 sm:py-3 bg-[#131314]">
             <div className="hidden lg:block flex-1" />
-            <div className="flex items-center gap-1.5 sm:gap-2.5 px-2 py-1.5 sm:px-3 sm:py-2 rounded-full bg-[#1f1f1f] border border-white/5 shadow-xl min-w-0">
+            <div className="flex items-center gap-1 sm:gap-2.5 px-2 py-1.5 sm:px-3 sm:py-2 rounded-full bg-[#1f1f1f] border border-white/5 shadow-xl min-w-0">
                 <button
                     onClick={onToggleAudio}
                     aria-label={micOn ? "Mute" : "Unmute"}
@@ -217,6 +257,46 @@ export default function ControlBar({
                     </button>
                 )}
 
+                {/* Task 19.1 — Phones have no room for another button, so there the reactions sit in the ⋮ menu. */}
+                {onReact && (
+                    <div ref={reactionsRef} className="relative hidden sm:block">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setLayoutMenuOpen(false);
+                                setReactionsOpen((prev) => canReact && !prev);
+                            }}
+                            aria-label="Send a reaction"
+                            aria-expanded={reactionsOpen && canReact}
+                            // Not the native `disabled`, which would hide the tooltip in some browsers.
+                            aria-disabled={!canReact}
+                            title={canReact ? "Send a reaction" : REACTIONS_OFF_TEXT}
+                            className={`${ROUND_BUTTON_CLASS} ${toggleButtonClass(reactionsOpen && canReact)} ${canReact ? "" : "opacity-50 cursor-not-allowed"}`}
+                        >
+                            <Smile className={ICON_CLASS} />
+                        </button>
+                        {reactionsOpen && canReact && (
+                            <ReactionPicker
+                                onPick={onReact}
+                                className="absolute bottom-full left-1/2 -translate-x-1/2 mb-3 z-50"
+                            />
+                        )}
+                    </div>
+                )}
+
+                {onToggleHand && (
+                    <button
+                        type="button"
+                        onClick={onToggleHand}
+                        aria-label={handRaised ? "Lower hand" : "Raise hand"}
+                        aria-pressed={handRaised}
+                        title={handRaised ? "Lower hand (Alt+Y)" : "Raise hand (Alt+Y)"}
+                        className={`${ROUND_BUTTON_CLASS} ${toggleButtonClass(handRaised)}`}
+                    >
+                        <Hand className={ICON_CLASS} />
+                    </button>
+                )}
+
                 {onChangeLayout && (
                     <div className="relative">
                         <button
@@ -225,15 +305,30 @@ export default function ControlBar({
                             aria-label="More options"
                             aria-haspopup="menu"
                             aria-expanded={layoutMenuOpen}
-                            className={`${ROUND_BUTTON_CLASS} w-9 sm:w-10 ${toggleButtonClass(layoutMenuOpen)}`}
+                            className={`relative ${ROUND_BUTTON_CLASS} w-9 sm:w-10 ${toggleButtonClass(layoutMenuOpen)}`}
                         >
                             <MoreVertical className={ICON_CLASS} />
+                            {pollNeedsVote && <PollBadge className="md:hidden" />}
                         </button>
                         {layoutMenuOpen && (
                             <div
                                 role="menu"
                                 className="absolute bottom-full right-1/2 translate-x-1/2 mb-3 w-64 max-w-[calc(100vw-1rem)] py-1.5 px-1.5 rounded-xl bg-[#1f1f1f] border border-[#333537] shadow-2xl z-50 text-left"
                             >
+                                {onReact && !canReact && (
+                                    <p className="sm:hidden px-3 pt-1 pb-2.5 mb-1.5 border-b border-[#333537] text-xs text-[#9aa0a6]">
+                                        {REACTIONS_OFF_TEXT}
+                                    </p>
+                                )}
+                                {onReact && canReact && (
+                                    <ReactionPicker
+                                        onPick={(reaction) => {
+                                            setLayoutMenuOpen(false);
+                                            onReact(reaction);
+                                        }}
+                                        className="sm:hidden pb-1.5 mb-1.5 border-b border-[#333537]"
+                                    />
+                                )}
                                 <button
                                     type="button"
                                     role="menuitem"
@@ -246,6 +341,22 @@ export default function ControlBar({
                                     <LayoutGrid className="w-4 h-4 text-[#c4c7c5] shrink-0" />
                                     Adjust view
                                 </button>
+                                {/* Narrow screens have no room for the Meeting tools button, so it sits here. */}
+                                {onToggleMeetingTools && (
+                                    <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={() => {
+                                            setLayoutMenuOpen(false);
+                                            onToggleMeetingTools();
+                                        }}
+                                        className="md:hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left text-sm text-[#e3e3e3] hover:bg-[#333537] transition cursor-pointer"
+                                    >
+                                        <Grid3x3 className="w-4 h-4 text-[#c4c7c5] shrink-0" />
+                                        Meeting tools
+                                        {pollNeedsVote && <span className="ml-auto text-xs font-medium text-[#a8c7fa]">Vote now</span>}
+                                    </button>
+                                )}
                                 {onToggleFullscreen && (
                                     <button
                                         type="button"
@@ -302,7 +413,7 @@ export default function ControlBar({
                     onClick={onEndCall}
                     aria-label="Leave call"
                     title="Leave call"
-                    className="h-10 sm:h-12 px-5 sm:px-6 rounded-full bg-[#ea4335] hover:bg-[#d93025] text-white flex items-center justify-center transition cursor-pointer shrink-0"
+                    className="h-10 sm:h-12 px-4 sm:px-6 rounded-full bg-[#ea4335] hover:bg-[#d93025] text-white flex items-center justify-center transition cursor-pointer shrink-0"
                 >
                     <PhoneOff className={ICON_CLASS} />
                 </button>
@@ -323,6 +434,24 @@ export default function ControlBar({
                         </span>
                     )}
                 </button>
+
+                {onToggleMeetingTools && (
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setLayoutMenuOpen(false);
+                            onToggleMeetingTools();
+                        }}
+                        title="Meeting tools"
+                        aria-label={pollNeedsVote ? "Meeting tools, vote now" : "Meeting tools"}
+                        aria-pressed={meetingToolsOpen}
+                        // ROUND_BUTTON_CLASS sets `flex`, so narrow screens need the stronger max-md rule.
+                        className={`relative ${ROUND_BUTTON_CLASS} max-md:hidden ${sideButtonClass(meetingToolsOpen)}`}
+                    >
+                        <Grid3x3 className={ICON_CLASS} />
+                        {pollNeedsVote && <PollBadge />}
+                    </button>
+                )}
 
                 {isPrivileged && (
                     <button
@@ -434,7 +563,7 @@ export default function ControlBar({
                             </div>
                         )}
 
-                        {(onToggleHideNoVideo || onToggleHideSelfView || onToggleMirrorSelfView) && (
+                        {(onToggleHideNoVideo || onToggleHideReactions || onToggleHideSelfView || onToggleMirrorSelfView) && (
                             <div className="pt-2 border-t border-[#333537] space-y-0.5">
                                 {onToggleHideNoVideo && (
                                     <ToggleRow
@@ -442,6 +571,14 @@ export default function ControlBar({
                                         label="Hide tiles without video"
                                         checked={hideNoVideo}
                                         onToggle={onToggleHideNoVideo}
+                                    />
+                                )}
+                                {onToggleHideReactions && (
+                                    <ToggleRow
+                                        icon={<Smile className="w-4 h-4" />}
+                                        label="Hide reactions"
+                                        checked={hideReactions}
+                                        onToggle={onToggleHideReactions}
                                     />
                                 )}
                                 {onToggleHideSelfView && (

@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Eye, EyeOff, FlipHorizontal2, Maximize2, MicOff, MoreVertical, Pencil, Pin, PinOff } from "lucide-react";
+import RaisedHandBadge from "./RaisedHandBadge";
+import { TileReactions } from "./Reactions";
 import VideoTile from "./VideoTile";
 import { initialsOf, tileTintOf } from "../../utils/meetingFormat";
 
@@ -85,7 +87,7 @@ function OffscreenAudio({ stream }) {
     );
 }
 
-function SelfView({ localVideoRef, self, canRename, onRenameSelf, mirrored = true, isPinnedSelf = false, onTogglePinSelf, onHideSelfView, onToggleMirrorSelfView }) {
+function SelfView({ localVideoRef, self, handRaised = false, reactions = null, canRename, onRenameSelf, mirrored = true, isPinnedSelf = false, onTogglePinSelf, onHideSelfView, onToggleMirrorSelfView }) {
     const { name, avatar, micOn, cameraOn } = self;
     const tint = tileTintOf(`self:${name}`);
     const [selfMenuOpen, setSelfMenuOpen] = useState(false);
@@ -248,7 +250,9 @@ function SelfView({ localVideoRef, self, canRename, onRenameSelf, mirrored = tru
                     </div>
                 </div>
             )}
+            <TileReactions reactions={reactions} />
             <div className="absolute bottom-3 left-3.5 flex items-center gap-1.5 max-w-[90%] z-10">
+                {handRaised && <RaisedHandBadge />}
                 <span className="text-sm text-white font-medium truncate drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
                     {name} (You)
                 </span>
@@ -275,6 +279,8 @@ export default function VideoStage({
     layout = "auto",
     activeSpeakerId = null,
     speakingIds = null,
+    raisedHandIds = null,
+    reactions = [],
     tilesPerPage = 9,
     hideNoVideo = false,
     pinnedKey = null,
@@ -393,6 +399,8 @@ export default function VideoStage({
                 status={status}
                 isScreenShare={isScreenShare}
                 isSpeaking={isSpeaking}
+                handRaised={Boolean(!isScreenShare && raisedHandIds?.has(video.socketId))}
+                reactions={isScreenShare ? null : reactions.filter((r) => r.socketId === video.socketId)}
                 isPinned={isPinned}
                 onTogglePin={onTogglePin ? () => onTogglePin(video, isScreenShare) : undefined}
                 isSpotlight={isSpotlight}
@@ -410,6 +418,8 @@ export default function VideoStage({
     const selfViewProps = {
         localVideoRef,
         self,
+        handRaised: Boolean(raisedHandIds?.has(self.id)),
+        reactions: reactions.filter((r) => r.socketId === self.id),
         canRename,
         onRenameSelf,
         mirrored: mirrorSelfView,

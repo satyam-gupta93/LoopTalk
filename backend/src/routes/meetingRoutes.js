@@ -6,6 +6,7 @@ import {
   issueGuestPass,
   getMeetingHistory,
   getMeetingAttendance,
+  getMeetingPolls,
   hideMeetingFromHistory,
   endMeeting,
   restartMeeting,
@@ -40,5 +41,8 @@ MeetingRouter.get("/:code/password", requireAuth, getMeetingPassword);
 
 // Task 5.9 — Host-only attendance report.
 MeetingRouter.get("/:code/attendance", requireAuth, getMeetingAttendance);
+
+// Task 20.4 — Host-only results of the meeting's finished polls.
+MeetingRouter.get("/:code/polls", requireAuth, getMeetingPolls);
 
 export default MeetingRouter;

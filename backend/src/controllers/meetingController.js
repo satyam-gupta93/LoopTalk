@@ -5,6 +5,7 @@ import { Attendance } from "../models/attendanceModel.js";
 import { User } from "../models/userModel.js";
 import { generateMeetingCode, MEETING_CODE_REGEX } from "../utils/meetingCode.js";
 import { closeAllOpenVisitsForMeeting } from "../utils/attendance.js";
+import { endActivePollForMeeting, listEndedPolls } from "../utils/polls.js";
 import { signGuestPass, validateGuestName } from "../utils/guestPass.js";
 import { resolveRole } from "../utils/roles.js";
 import { ACTIONS, assertPermission } from "../utils/permissions.js";
@@ -32,6 +33,7 @@ const SETTING_KEYS = [
   "allowScreenShare",
   "allowSelfUnmute",
   "allowSelfRename",
+  "allowReactions",
   "isLocked",
 ];
 
@@ -44,6 +46,7 @@ const SETTING_LABELS = {
   allowScreenShare: "screen sharing",
   allowSelfUnmute: "participants unmuting themselves",
   allowSelfRename: "participants renaming themselves",
+  allowReactions: "reactions",
 };
 
 const publicSettings = (settings = {}) =>
@@ -51,7 +54,7 @@ const publicSettings = (settings = {}) =>
     SETTING_KEYS.map((key) => [
       key,
       settings[key] === undefined
-        ? ["allowGuests", "allowChat", "allowScreenShare", "allowSelfUnmute", "allowSelfRename"].includes(key)
+        ? ["allowGuests", "allowChat", "allowScreenShare", "allowSelfUnmute", "allowSelfRename", "allowReactions"].includes(key)
         : Boolean(settings[key]),
     ])
   );
@@ -387,6 +390,10 @@ export const endMeeting = async (req, res) => {
 
     await closeAllOpenVisitsForMeeting(meeting._id, "meeting ended");
     broadcastMeetingEnded(meeting.code);
+    // Task 20.4 — After the broadcast, when nobody is left inside to launch another poll.
+    await endActivePollForMeeting(meeting._id, meeting.endedAt).catch((err) =>
+      console.error("Failed to end the active poll:", err)
+    );
     recordHostAction({
       meetingCode: meeting.code,
       action: "end-meeting",
@@ -440,6 +447,8 @@ export const restartMeeting = async (req, res) => {
     }
 
     cancelEmptyRoomTimer(meeting.code);
+    // Task 20.4 — A poll from before the meeting ended must not come back to life.
+    if (meeting.status === "ended") await endActivePollForMeeting(meeting._id, meeting.endedAt || new Date());
     meeting.status = "created";
     meeting.endedAt = null;
     meeting.emptySince = null;
@@ -814,6 +823,55 @@ export const getMeetingAttendance = async (req, res) => {
     });
   } catch (error) {
     console.error("Get meeting attendance error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// Task 20.4 — Host-only results of the meeting's finished polls.
+export const getMeetingPolls = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode }).select("_id code title hostId status endedAt");
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        message: "Meeting not found",
+      });
+    }
+
+    const actorRole = getMeetingRole(meeting, req.user._id);
+    const perm = assertPermission({ actorRole, action: ACTIONS.VIEW_POLL_HISTORY });
+    if (!perm.allowed) {
+      return res.status(httpStatus.FORBIDDEN).json({
+        success: false,
+        code: perm.code,
+        message: perm.message,
+      });
+    }
+
+    // Covers meetings that ended before polls were closed along with them.
+    if (meeting.status === "ended") await endActivePollForMeeting(meeting._id, meeting.endedAt || new Date());
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      meeting: {
+        code: meeting.code,
+        title: meeting.title || "LoopTalk meeting",
+      },
+      polls: await listEndedPolls(meeting._id),
+    });
+  } catch (error) {
+    console.error("Get meeting polls error:", error);
     return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
       success: false,
       message: "Something went wrong. Please try again shortly.",

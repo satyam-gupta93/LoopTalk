@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Info } from "lucide-react";
+import { Hand, Info } from "lucide-react";
 import { initialsOf, tileTintOf } from "../../utils/meetingFormat";
 
 const formatClock = (date) =>
@@ -32,6 +32,7 @@ export default function MeetingHeader({
     participantCount,
     previewPeople = [],
     waitingCount = 0,
+    handCount = 0,
     participantsOpen = false,
     onCopyInvite,
     onToggleParticipants,
@@ -99,7 +100,11 @@ export default function MeetingHeader({
             <button
                 type="button"
                 onClick={onToggleParticipants}
-                aria-label={`${participantCount} participants`}
+                aria-label={[
+                    `${participantCount} participants`,
+                    waitingCount > 0 && `${waitingCount} waiting`,
+                    handCount > 0 && `${handCount} ${handCount === 1 ? "hand" : "hands"} raised`,
+                ].filter(Boolean).join(", ")}
                 title="People"
                 className={`relative flex items-center gap-2 h-9 pl-2 pr-3.5 rounded-full border transition cursor-pointer ${
                     participantsOpen
@@ -128,6 +133,15 @@ export default function MeetingHeader({
                         className="absolute -top-1 -left-1 min-w-5 h-5 px-1 bg-amber-500 text-slate-950 rounded-full flex items-center justify-center text-[11px] font-bold shadow"
                     >
                         +{waitingCount}
+                    </span>
+                )}
+                {handCount > 0 && (
+                    <span
+                        aria-hidden="true"
+                        className="-mr-1.5 h-5 px-1.5 shrink-0 bg-[#fdd663] text-[#202124] rounded-full flex items-center justify-center gap-0.5 text-[11px] font-bold tabular-nums"
+                    >
+                        <Hand className="w-3 h-3" />
+                        {handCount}
                     </span>
                 )}
             </button>

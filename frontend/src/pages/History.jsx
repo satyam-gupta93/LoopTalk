@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import {
   ArrowRight,
   Calendar,
+  ChartColumn,
   Check,
   ClipboardList,
   Clock,
@@ -18,6 +19,7 @@ import { AuthContext } from "../contexts/AuthContext";
 import withAuth from "../utils/withAuth";
 import UserMenu from "../components/UserMenu";
 import AttendanceModal from "../components/AttendanceModal";
+import PollHistoryModal from "../components/PollHistoryModal";
 
 const PAGE_SIZE = 10;
 
@@ -84,6 +86,7 @@ function History() {
   const [copiedCode, setCopiedCode] = useState(null);
   const [removingCode, setRemovingCode] = useState(null);
   const [attendanceCode, setAttendanceCode] = useState(null);
+  const [pollsCode, setPollsCode] = useState(null);
   const navigate = useNavigate();
 
   // Fetch page 1 immediately whenever filter or search changes.
@@ -211,7 +214,7 @@ function History() {
           <div className="mb-6">
             <h1 className="text-4xl font-bold mb-2 text-white">Meeting History</h1>
             <p className="text-slate-400">
-              Revisit, rejoin, share, or inspect attendance for your meetings
+              Revisit, rejoin, share, or view attendance and polls for your meetings
             </p>
           </div>
 
@@ -319,7 +322,7 @@ function History() {
                 {meetings.map((meeting) => (
                   <div
                     key={meeting.id}
-                    className="rounded-2xl bg-slate-900 border border-slate-800 p-5 flex flex-col md:flex-row md:items-center md:justify-between gap-4"
+                    className="rounded-2xl bg-slate-900 border border-slate-800 p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4"
                   >
                     <div className="space-y-2 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -375,14 +378,24 @@ function History() {
                       )}
 
                       {meeting.role === "Host" && (
-                        <button
-                          type="button"
-                          onClick={() => setAttendanceCode(meeting.code)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-sm font-medium transition cursor-pointer"
-                        >
-                          <ClipboardList className="w-4 h-4" />
-                          View attendance
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setAttendanceCode(meeting.code)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-sm font-medium transition cursor-pointer"
+                          >
+                            <ClipboardList className="w-4 h-4" />
+                            View attendance
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPollsCode(meeting.code)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-sm font-medium transition cursor-pointer"
+                          >
+                            <ChartColumn className="w-4 h-4" />
+                            View polls
+                          </button>
+                        </>
                       )}
 
                       <button
@@ -438,6 +451,7 @@ function History() {
         meetingCode={attendanceCode}
         onClose={() => setAttendanceCode(null)}
       />
+      <PollHistoryModal meetingCode={pollsCode} onClose={() => setPollsCode(null)} />
     </div>
   );
 }
