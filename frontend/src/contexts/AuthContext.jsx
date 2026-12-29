@@ -613,6 +613,14 @@ export const AuthProvider = ({ children }) => {
         return request.data;
     };
 
+    const getMeetingPolls = async (code) => {
+        const request = await authRequest({
+            method: "get",
+            url: `${server}/api/meetings/${encodeURIComponent(code)}/polls`,
+        });
+        return request.data;
+    };
+
     // Fresh access token for identifying this user to the meeting socket, or null when signed out.
     const getAccessToken = async () => {
         const secondsLeft = (accessExpiresAtRef.current - Date.now()) / 1000;
@@ -665,6 +673,7 @@ export const AuthProvider = ({ children }) => {
                 getMeetingHistory,
                 hideMeetingFromHistory,
                 getMeetingAttendance,
+                getMeetingPolls,
                 getAccessToken,
             }}
         >

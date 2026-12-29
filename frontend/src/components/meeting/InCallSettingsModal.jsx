@@ -11,7 +11,9 @@ const GENERAL_SETTING_TOGGLES = [
     { key: "waitingRoom", label: "Waiting room", hint: "Hold new participants until the host admits them." },
     { key: "allowGuests", label: "Allow guests", hint: "Let people without an account join." },
     { key: "muteOnEntry", label: "Mute on entry", hint: "Automatically mute new participants when they join." },
+    { key: "cameraOffOnEntry", label: "Camera off on entry", hint: "New participants join with their camera off." },
     { key: "allowChat", label: "Send chat messages", hint: "Let participants post in-call messages." },
+    { key: "allowReactions", label: "Send reactions", hint: "Let participants send emoji reactions." },
     { key: "allowScreenShare", label: "Share their screen", hint: "Let participants present their screen." },
     { key: "allowSelfUnmute", label: "Unmute themselves", hint: "Let muted participants turn their microphone back on." },
     { key: "allowSelfRename", label: "Rename themselves", hint: "Let participants change their display name." },
@@ -25,6 +27,7 @@ export default function InCallSettingsModal({
     meetingSettings,
     savingSettingKey,
     onToggleSetting,
+    passwordControls = null,
     mirrorSelfView = true,
     onToggleMirrorSelfView,
     devices,
@@ -259,7 +262,10 @@ export default function InCallSettingsModal({
                                 <div className="space-y-3">
                                     {GENERAL_SETTING_TOGGLES.map(({ key, label, hint }) => {
                                         const isBooleanDefaultFalse =
-                                            key === "isLocked" || key === "waitingRoom" || key === "muteOnEntry";
+                                            key === "isLocked" ||
+                                            key === "waitingRoom" ||
+                                            key === "muteOnEntry" ||
+                                            key === "cameraOffOnEntry";
                                         const enabled = isBooleanDefaultFalse
                                             ? Boolean(meetingSettings?.[key])
                                             : meetingSettings?.[key] !== false;
@@ -292,6 +298,9 @@ export default function InCallSettingsModal({
                                         );
                                     })}
                                 </div>
+                                {passwordControls && (
+                                    <div className="pt-4 border-t border-[#333537]">{passwordControls}</div>
+                                )}
                             </div>
                         )}
                     </div>

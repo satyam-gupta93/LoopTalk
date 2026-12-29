@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { ChevronDown, Lock, Mic, MicOff, MoreVertical, Search, Unlock, UserPlus, X } from "lucide-react";
+import { ChevronDown, Hand, Lock, Mic, MicOff, MoreVertical, Search, Unlock, UserPlus, X } from "lucide-react";
+import RaisedHandBadge from "./RaisedHandBadge";
 import { formatWaitDuration, initialsOf, tileTintOf } from "../../utils/meetingFormat";
 
 const Avatar = ({ src, name, sizeClass }) =>
@@ -33,6 +34,7 @@ const MenuItem = ({ onClick, tone = "default", children }) => (
 
 const PARTICIPANT_PERMISSION_TOGGLES = [
     { key: "allowChat", label: "Send chat messages" },
+    { key: "allowReactions", label: "Send reactions" },
     { key: "allowScreenShare", label: "Share their screen" },
     { key: "allowSelfUnmute", label: "Unmute themselves" },
     { key: "allowSelfRename", label: "Rename themselves" },
@@ -119,6 +121,8 @@ export default function ParticipantPanel({
     onSearchChange,
     onClose,
     spotlightSocketId = null,
+    raisedHandIds = null,
+    handQueue = [],
     onOpenMuteAll,
     onCopyInvite,
     meetingSettings,
@@ -129,6 +133,7 @@ export default function ParticipantPanel({
     onDenyWaiting,
     actions,
 }) {
+    // Keyed by list as well as person, since someone with a raised hand appears in two lists.
     const [openActionMenuId, setOpenActionMenuId] = useState(null);
     const [hostControlsOpen, setHostControlsOpen] = useState(false);
     const [contributorsOpen, setContributorsOpen] = useState(true);
@@ -153,13 +158,24 @@ export default function ParticipantPanel({
     // Meet shows one "Contributors" list with the host first, not separate Hosts/Participants groups.
     const sortedEntries = [...hostEntries, ...memberEntries];
 
+    // Task 18.2 — Server order is the queue order. Number before searching so positions never shift.
+    const handEntries = handQueue
+        .map(({ socketId }, index) => ({
+            id: socketId,
+            name: participants[socketId] || "Participant",
+            role: socketId === self.id ? self.role : participantRoles[socketId],
+            queueNumber: index + 1,
+        }))
+        .filter((e) => matchesSearch(e.name));
+
     const runAction = (action, id, ...args) => {
         setOpenActionMenuId(null);
         action(id, ...args);
     };
 
-    const renderEntry = ({ id, name, role }) => {
+    const renderEntry = ({ id, name, role, queueNumber = null }) => {
         const isSelf = id === self.id;
+        const menuKey = queueNumber ? `hand:${id}` : id;
         const entryIsGuest = isSelf ? self.isGuest : Boolean(guestFlags[id]);
         const entryAvatar = isSelf ? self.avatar : participantAvatars[id];
         const entryStatus = isSelf ? self.status : participantMediaStatus[id];
@@ -171,6 +187,14 @@ export default function ParticipantPanel({
                 className="relative flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg hover:bg-white/5 transition"
             >
                 <div className="flex items-center gap-3 min-w-0">
+                    {queueNumber && (
+                        <span
+                            aria-label={`Number ${queueNumber} in the queue`}
+                            className="min-w-6 h-6 px-1.5 shrink-0 rounded-full bg-[#fdd663] text-[#202124] flex items-center justify-center text-xs font-semibold tabular-nums"
+                        >
+                            {queueNumber}
+                        </span>
+                    )}
                     <Avatar src={entryAvatar} name={name} sizeClass="w-10 h-10" />
                     <div className="min-w-0">
                         <span className="block text-sm text-[#e3e3e3] font-medium truncate">
@@ -184,7 +208,19 @@ export default function ParticipantPanel({
                         )}
                     </div>
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
+                    {queueNumber && (
+                        <button
+                            type="button"
+                            onClick={() => runAction(actions.onLowerHand, id)}
+                            aria-label={isSelf ? "Lower your hand" : `Lower ${name}'s hand`}
+                            title="Lower hand"
+                            className="px-2.5 py-1 rounded-full text-xs font-medium text-[#a8c7fa] hover:bg-[#333537] transition cursor-pointer"
+                        >
+                            Lower
+                        </button>
+                    )}
+                    {!queueNumber && raisedHandIds?.has(id) && <RaisedHandBadge />}
                     <span
                         title={entryStatus?.micOn ? "Microphone on" : "Muted"}
                         className="text-[#c4c7c5] flex items-center"
@@ -196,16 +232,19 @@ export default function ParticipantPanel({
                             <button
                                 type="button"
                                 aria-label={`Actions for ${name}`}
-                                onClick={() => setOpenActionMenuId((cur) => (cur === id ? null : id))}
+                                onClick={() => setOpenActionMenuId((cur) => (cur === menuKey ? null : menuKey))}
                                 className="p-1.5 rounded-full text-[#c4c7c5] hover:text-white hover:bg-[#333537] transition cursor-pointer"
                             >
                                 <MoreVertical className="w-4 h-4" />
                             </button>
-                            {openActionMenuId === id && (
+                            {openActionMenuId === menuKey && (
                                 <div
                                     role="menu"
                                     className="absolute right-0 top-full mt-1 w-48 py-1.5 rounded-xl bg-[#1f1f1f] border border-[#333537] shadow-2xl z-50"
                                 >
+                                    {raisedHandIds?.has(id) && (
+                                        <MenuItem onClick={() => runAction(actions.onLowerHand, id)}>Lower hand</MenuItem>
+                                    )}
                                     <MenuItem onClick={() => runAction(actions.onMute, id)}>Mute</MenuItem>
                                     <MenuItem onClick={() => runAction(actions.onAskToUnmute, id)}>Ask to unmute</MenuItem>
                                     <MenuItem onClick={() => runAction(actions.onStopVideo, id)}>Stop video</MenuItem>
@@ -378,6 +417,27 @@ export default function ParticipantPanel({
                 )}
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4 space-y-4">
+                {isPrivileged && handEntries.length > 0 && (
+                    <section aria-label="Raised hands" className="rounded-xl bg-[#282a2c]">
+                        <div className="flex items-center gap-2 px-3.5 py-3">
+                            <Hand className="w-4 h-4 text-[#fdd663]" />
+                            <span className="text-sm font-medium text-[#e3e3e3]">Raised hands</span>
+                            <span className="min-w-5 h-5 px-1.5 rounded-full bg-[#e3e3e3] text-[#1f1f1f] flex items-center justify-center text-[11px] font-semibold">
+                                {handQueue.length}
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => actions.onLowerAllHands()}
+                                className="ml-auto px-2.5 py-1 rounded-full text-xs font-medium text-[#a8c7fa] hover:bg-[#333537] transition cursor-pointer"
+                            >
+                                Lower all hands
+                            </button>
+                        </div>
+                        <div className="mx-3.5 border-t border-white/10" />
+                        <div className="p-1.5 space-y-0.5">{handEntries.map(renderEntry)}</div>
+                    </section>
+                )}
+
                 {isPrivileged && filteredWaiting.length > 0 && (
                     <WaitingGroup
                         entries={filteredWaiting}

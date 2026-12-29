@@ -48,6 +48,28 @@ body {
   border-color: var(--mantine-color-red-7);
 }
 
+/* Task 19.1 — Each reaction is a full-height strip with the emoji at its foot, so moving it by a share
+   of its own height carries the emoji up the tile or screen at any size. Length matches useReactions. */
+.reaction-float {
+  animation: reaction-float 4s ease-out both;
+  will-change: transform, opacity;
+}
+
+@keyframes reaction-float {
+  0% { transform: translateY(0) scale(0.6); opacity: 0; }
+  10% { transform: translateY(-6%) scale(1); opacity: 1; }
+  70% { opacity: 1; }
+  100% { transform: translateY(-75%) scale(1); opacity: 0; }
+}
+
+/* Task 19.3 — No movement or fading; Reactions.jsx lays them out as still badges with motion-reduce: classes. */
+@media (prefers-reduced-motion: reduce) {
+  .reaction-float {
+    animation: none;
+    will-change: auto;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

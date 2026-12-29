@@ -134,11 +134,29 @@ import {
     assertParticipantRight,
 } from "../utils/permissions.js";
 import { recordHostAction } from "../utils/hostActionLog.js";
+import { isAllowedReaction } from "../utils/reactions.js";
+import {
+    castPollVote,
+    deletePollDraft,
+    endActivePollForMeeting,
+    endPoll,
+    findPollWithOwnVote,
+    getPollResults,
+    launchPollDraft,
+    listPolls,
+    savePollDraft,
+    sharePollResults,
+} from "../utils/polls.js";
 import {
     clearRoomState,
     clearSocketFromRoomState,
     getRoomState,
     getRoomStateSnapshot,
+    isHandRaised,
+    lowerAllHands,
+    rememberDroppedHand,
+    restoreHand,
+    setHandRaised,
     updateRoomState,
 } from "../utils/roomState.js";
 import jwt from "jsonwebtoken";
@@ -391,6 +409,7 @@ const loadMeetingIntoCache = async (code) => {
     const meeting = await Meeting.findOne({ code }).select("hostId coHostIds coHostGuestIds settings");
     if (!meeting) return null;
     const entry = {
+        meetingId: String(meeting._id),
         hostId: meeting.hostId ? String(meeting.hostId) : null,
         coHostIds: (meeting.coHostIds || []).map(String),
         coHostGuestIds: (meeting.coHostGuestIds || []).map(String),
@@ -505,6 +524,100 @@ const broadcastMeetingSettings = (code, payload) => {
     }
 };
 
+// Task 20.1 — Polls are stored by meeting id, which the cache holds once the meeting has loaded.
+const getMeetingId = async (code) =>
+    meetingCache.get(code)?.meetingId || (await loadMeetingIntoCache(code))?.meetingId || null;
+
+// Sends the poll list to the given sockets. Anyone who isn't host or co-host gets an empty list,
+// so a demoted co-host's screen is cleared.
+const sendPolls = async (code, socketIds) => {
+    try {
+        const roles = participantRoles[code] || {};
+        const needsList = socketIds.some((sid) => isPrivilegedRole(roles[sid]));
+        const meetingId = needsList ? await getMeetingId(code) : null;
+        const polls = meetingId ? await listPolls(meetingId) : [];
+        for (const sid of socketIds) {
+            const allowed = isPrivilegedRole(participantRoles[code]?.[sid]);
+            ioInstance?.to(sid).emit("polls-updated", { polls: allowed ? polls : [] });
+        }
+    } catch (err) {
+        console.error("Failed to send polls:", err);
+    }
+};
+
+const sendPollsToPrivileged = (code) =>
+    sendPolls(code, (connections[code] || []).filter((sid) => isPrivilegedRole(participantRoles[code]?.[sid])));
+
+// Task 20.3 — Host and co-hosts always get live results; everyone else gets totals only, once shared.
+const sendPollResults = async (code) => {
+    const pollId = getRoomState(code).activePoll?.id;
+    const meetingId = pollId ? await getMeetingId(code) : null;
+    if (!meetingId) return;
+    const present = new Map();
+    for (const sid of connections[code] || []) {
+        const key = socketIdentity[sid]?.participantKey;
+        if (key) present.set(key, participants[code]?.[sid] || socketIdentity[sid].displayName);
+    }
+    const results = await getPollResults({ meetingId, pollId, present });
+    if (!results) return;
+    for (const sid of connections[code] || []) {
+        if (isPrivilegedRole(participantRoles[code]?.[sid])) {
+            ioInstance?.to(sid).emit("poll-results", results.hostView);
+        } else if (results.shared) {
+            ioInstance?.to(sid).emit("poll-results", results.totals);
+        }
+    }
+};
+
+// Votes that arrive close together share one update, sent within about a third of a second.
+// Updates run one at a time per meeting, so an older count can never overwrite a newer one.
+const POLL_RESULTS_DELAY_MS = 300;
+const pollResultsJobs = new Map(); // code -> { again }
+
+const schedulePollResults = (code) => {
+    if (!getRoomState(code).activePoll) return;
+    const running = pollResultsJobs.get(code);
+    if (running) {
+        running.again = true;
+        return;
+    }
+    const job = { again: false };
+    pollResultsJobs.set(code, job);
+    setTimeout(async () => {
+        job.again = false;
+        try {
+            await sendPollResults(code);
+        } catch (err) {
+            console.error("Failed to send poll results:", err);
+        }
+        pollResultsJobs.delete(code);
+        if (job.again) schedulePollResults(code);
+    }, POLL_RESULTS_DELAY_MS);
+};
+
+// Task 20.2 — Tells someone who just joined or reconnected what they voted. Live room state normally holds
+// the active poll already; after a server restart it is empty, so the poll is put back for everyone.
+const sendOwnVote = async (code, socketId) => {
+    try {
+        const participantKey = socketIdentity[socketId]?.participantKey;
+        const meetingId = await getMeetingId(code);
+        if (!participantKey || !meetingId) return;
+        // Task 20.4 — A finished poll stays on screen until the next launch, so it is looked up by id.
+        const pollId = getRoomState(code).activePoll?.id;
+        const current = await findPollWithOwnVote({ meetingId, participantKey, pollId });
+        if (!current || !connections[code]?.includes(socketId)) return;
+        ioInstance?.to(socketId).emit("own-vote", { pollId: current.poll.id, optionIds: current.optionIds });
+        if (!getRoomState(code).activePoll) {
+            const snapshot = updateRoomState(code, { activePoll: current.poll });
+            for (const peerId of connections[code]) ioInstance?.to(peerId).emit("room-state", snapshot);
+        }
+        // They need any results they may see, and the number of people present has changed.
+        schedulePollResults(code);
+    } catch (err) {
+        console.error("Failed to load the active poll:", err);
+    }
+};
+
 // socketId -> true for guests in the room, so clients can show Guest badges and hide host-only offers.
 const getGuestFlags = (code) => {
     const flags = {};
@@ -533,6 +646,8 @@ const broadcastRoleChange = (code, { socketId, role, notice = null, broadcastNot
     }
     broadcastWaitingHostPresence(key);
     sendWaitingListToSocket(socketId, key);
+    sendPolls(key, [socketId]);
+    schedulePollResults(key);
 };
 
 const broadcastMeetingNotice = (code, message) => {
@@ -716,10 +831,15 @@ const scheduleEmptyRoomEnd = (code) => {
         emptyRoomTimers.delete(key);
         if (getActiveParticipantCount(key) > 0) return;
         try {
-            await Meeting.updateOne(
+            const ended = await Meeting.findOneAndUpdate(
                 { code: key, status: "live" },
                 { $set: { status: "ended", endedAt: new Date(), emptySince: null } }
-            );
+            ).select("_id");
+            // Task 20.4 — The active poll ends with the meeting.
+            if (ended) {
+                clearRoomState(key);
+                await endActivePollForMeeting(ended._id);
+            }
         } catch (err) {
             console.error("Failed to auto-end empty meeting:", err);
         }
@@ -833,6 +953,11 @@ const leaveCurrentMeeting = (socketId, defaultReason = "left") => {
         delete participantAvatars[roomCode][socketId];
     }
 
+    // Task 18.3 — Only a dropped connection keeps its hand for 30s; leaving or being removed clears it for good.
+    if (leaveReason === "connection lost") {
+        rememberDroppedHand(roomCode, socketId, identity?.participantKey);
+    }
+
     // Task P.2 — Clear departed socket from live room state and notify remaining peers.
     const roomStateCleanup = clearSocketFromRoomState(roomCode, socketId);
     if (roomStateCleanup.changed && connections[roomCode]?.length > 0) {
@@ -842,6 +967,7 @@ const leaveCurrentMeeting = (socketId, defaultReason = "left") => {
     }
 
     broadcastWaitingHostPresence(roomCode);
+    schedulePollResults(roomCode);
 
     if (connections[roomCode].length === 0) {
         delete connections[roomCode];
@@ -950,6 +1076,9 @@ const connectToSocket = (server) => {
                 password && typeof password === "object" ? password.password || "" : password || "";
             const invitePasscode =
                 password && typeof password === "object" ? password.invitePasscode || "" : "";
+            // Task 18.3 — The socket this person had before reconnecting, used to carry their raised hand over.
+            const previousSocketId =
+                reconnectFlag && typeof password?.previousSocketId === "string" ? password.previousSocketId : null;
 
             let check;
             try {
@@ -1188,7 +1317,25 @@ const connectToSocket = (server) => {
             }
 
             // Task P.2 — Send the live room state snapshot on join and on reconnect.
-            io.to(socket.id).emit("room-state", getRoomStateSnapshot(roomKey));
+            // Task 18.3 — If they reconnected with a hand up, put it back and tell everyone.
+            const restoredHandSnapshot = previousSocketId && socketRoom[socket.id] === roomKey
+                ? restoreHand(roomKey, {
+                    fromSocketId: previousSocketId,
+                    toSocketId: socket.id,
+                    participantKey,
+                    oldSocketIsTheirs:
+                        socketRoom[previousSocketId] === roomKey &&
+                        socketIdentity[previousSocketId]?.participantKey === participantKey,
+                })
+                : null;
+            if (restoredHandSnapshot) {
+                for (const peerId of connections[roomKey] || []) {
+                    io.to(peerId).emit("room-state", restoredHandSnapshot);
+                }
+            } else {
+                io.to(socket.id).emit("room-state", getRoomStateSnapshot(roomKey));
+            }
+            sendOwnVote(roomKey, socket.id);
 
             if (check.role === ROLES.HOST) {
                 cancelHostAbsenceTimer(roomKey);
@@ -1197,6 +1344,7 @@ const connectToSocket = (server) => {
             if (isPrivilegedRole(check.role)) {
                 broadcastWaitingHostPresence(roomKey);
                 sendWaitingListToSocket(socket.id, roomKey);
+                sendPolls(roomKey, [socket.id]);
             }
             if (restoredFrom) {
                 broadcastRoleChange(roomKey, {
@@ -1890,6 +2038,268 @@ const connectToSocket = (server) => {
             }
             logSocketHostAction(socket.id, roomCode, "spotlight", targetSocketId);
             return safeAck(ack, { ok: true, spotlight: snapshot.spotlight });
+        });
+
+        // Task 18.1 — Anyone in the meeting (guests included) raises or lowers their own hand.
+        // The client sends the state it wants, so repeated requests are harmless; at most one change per second.
+        socket.on("set-hand", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (typeof payload?.raised !== "boolean") {
+                return safeAck(ack, { ok: false, code: "INVALID_REQUEST", message: "Invalid request." });
+            }
+
+            const { raised } = payload;
+            if (isHandRaised(roomCode, socket.id) === raised) {
+                return safeAck(ack, { ok: true, raised });
+            }
+            if (!checkSocketRateLimit(socket.id, "set-hand", { max: 1, windowMs: 1000 })) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "RATE_LIMITED",
+                    message: "Please wait a moment before changing your hand again.",
+                });
+            }
+
+            const snapshot = setHandRaised(roomCode, socket.id, raised);
+            for (const peerId of connections[roomCode]) {
+                io.to(peerId).emit("room-state", snapshot);
+            }
+            return safeAck(ack, { ok: true, raised });
+        });
+
+        // Task 18.3 — Host or co-host lowers one person's hand. Already lowered counts as success, so two hosts
+        // clicking at once lower it once, notify once, and neither sees an error.
+        socket.on("lower-hand", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const targetSocketId = typeof payload?.targetSocketId === "string" ? payload.targetSocketId : null;
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.LOWER_HANDS, { targetSocketId, ack })) {
+                return;
+            }
+            if (!targetSocketId || !isHandRaised(roomCode, targetSocketId)) {
+                return safeAck(ack, { ok: true, loweredCount: 0 });
+            }
+
+            const snapshot = setHandRaised(roomCode, targetSocketId, false);
+            for (const peerId of connections[roomCode]) {
+                io.to(peerId).emit("room-state", snapshot);
+            }
+            if (targetSocketId !== socket.id) {
+                io.to(targetSocketId).emit("hand-lowered", { message: "The host lowered your hand." });
+            }
+            logSocketHostAction(socket.id, roomCode, "lower-hand", targetSocketId);
+            return safeAck(ack, { ok: true, loweredCount: 1 });
+        });
+
+        // Task 18.3 — Host or co-host lowers every raised hand at once.
+        socket.on("lower-all-hands", (ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.LOWER_HANDS, { ack })) {
+                return;
+            }
+
+            const { loweredIds, snapshot } = lowerAllHands(roomCode);
+            if (loweredIds.length === 0) {
+                return safeAck(ack, { ok: true, loweredCount: 0 });
+            }
+            for (const peerId of connections[roomCode]) {
+                io.to(peerId).emit("room-state", snapshot);
+            }
+            for (const loweredId of loweredIds) {
+                if (loweredId !== socket.id) {
+                    io.to(loweredId).emit("hand-lowered", { message: "The host lowered your hand." });
+                }
+            }
+            logSocketHostAction(socket.id, roomCode, "lower-all-hands", null, { count: loweredIds.length });
+            return safeAck(ack, { ok: true, loweredCount: loweredIds.length });
+        });
+
+        // Task 19.1 — Relay a reaction to everyone in the meeting, sender included. Anything that is not one
+        // emoji, or one of the older reaction ids, is ignored. The sender is always this socket.
+        socket.on("send-reaction", (payload) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) return;
+            const reaction = payload?.reaction;
+            if (!isAllowedReaction(reaction)) return;
+            // Task 19.2 — Host switch (host & co-hosts can always react), then 10 per 5 seconds per person
+            // across all their tabs and devices. Extra reactions are dropped without a message.
+            if (!checkParticipantRightForSocket(socket.id, roomCode, PARTICIPANT_RIGHTS.REACT).allowed) return;
+            const reactorKey = socketIdentity[socket.id]?.participantKey || socket.id;
+            if (!checkSocketRateLimit(reactorKey, "send-reaction", { max: 10, windowMs: 5000 })) return;
+            for (const peerId of connections[roomCode]) {
+                io.to(peerId).emit("reaction", { socketId: socket.id, reaction });
+            }
+        });
+
+        // Task 20.1 — Shared checks for host/co-host poll changes; `change` receives the meeting id.
+        // Every host and co-host then gets the new list, so their panels always match.
+        const changePolls = async (ack, action, change) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MANAGE_POLLS, { ack })) return;
+
+            try {
+                const meetingId = await getMeetingId(roomCode);
+                if (!meetingId) throw new Error(`Meeting ${roomCode} not found`);
+                const result = await change(meetingId, roomCode);
+                safeAck(ack, result);
+                if (result.ok) logSocketHostAction(socket.id, roomCode, action);
+                // A missing draft means this panel is out of date, so refresh it then too.
+                if (result.ok || result.code === "NOT_FOUND") await sendPollsToPrivileged(roomCode);
+            } catch (err) {
+                console.error(`Failed to ${action}:`, err);
+                safeAck(ack, {
+                    ok: false,
+                    code: "SERVER_ERROR",
+                    message: "Something went wrong. Please try again.",
+                });
+            }
+        };
+
+        socket.on("save-poll", (payload, ack) =>
+            changePolls(ack, "save-poll", (meetingId, roomCode) => {
+                const { userId, guestId, name } = describeSocket(socket.id, roomCode);
+                return savePollDraft({
+                    meetingId,
+                    pollId: payload?.pollId ?? null,
+                    input: payload?.poll,
+                    createdBy: { userId, guestId, name },
+                });
+            })
+        );
+
+        socket.on("delete-poll", (payload, ack) =>
+            changePolls(ack, "delete-poll", (meetingId) => deletePollDraft({ meetingId, pollId: payload?.pollId }))
+        );
+
+        // Task 20.2 — Opens a draft for everyone in the meeting.
+        socket.on("launch-poll", (payload, ack) =>
+            changePolls(ack, "launch-poll", async (meetingId, roomCode) => {
+                const result = await launchPollDraft({ meetingId, pollId: payload?.pollId });
+                if (!result.ok) return result;
+                // The meeting may have ended meanwhile; don't put a poll back into its cleared state.
+                if (!connections[roomCode]) return { ok: true };
+                const snapshot = updateRoomState(roomCode, { activePoll: result.poll });
+                for (const peerId of connections[roomCode]) {
+                    io.to(peerId).emit("room-state", snapshot);
+                }
+                schedulePollResults(roomCode);
+                return { ok: true };
+            })
+        );
+
+        // Task 20.3 — Shows the totals to everyone from now on; they keep updating as votes come in.
+        socket.on("share-poll-results", (payload, ack) =>
+            changePolls(ack, "share-poll-results", async (meetingId, roomCode) => {
+                const result = await sharePollResults({ meetingId, pollId: payload?.pollId });
+                const { activePoll } = getRoomState(roomCode);
+                if (!result.ok || activePoll?.id !== payload.pollId || activePoll.resultsShared) return result;
+                const snapshot = updateRoomState(roomCode, { activePoll: { ...activePoll, resultsShared: true } });
+                for (const peerId of connections[roomCode] || []) {
+                    io.to(peerId).emit("room-state", snapshot);
+                }
+                // For a finished poll, clients show their own "View results" notice instead.
+                if (activePoll.status === "active") {
+                    broadcastMeetingNotice(roomCode, "Poll results are now shared with everyone.");
+                }
+                schedulePollResults(roomCode);
+                return result;
+            })
+        );
+
+        // Task 20.4 — Closes voting. The finished poll stays in room state (status "ended") until the next
+        // launch, so late joiners and people who refresh still see the final results if they were shared.
+        socket.on("end-poll", (payload, ack) =>
+            changePolls(ack, "end-poll", async (meetingId, roomCode) => {
+                const result = await endPoll({ meetingId, pollId: payload?.pollId });
+                if (!result.ok) return result;
+                const { activePoll } = getRoomState(roomCode);
+                // Another host may have launched the next poll already; leave that one on screen.
+                if (!connections[roomCode] || (activePoll && activePoll.id !== result.poll.id)) return { ok: true };
+                const ended = { ...(activePoll || result.poll), status: "ended" };
+                const snapshot = updateRoomState(roomCode, { activePoll: ended });
+                for (const peerId of connections[roomCode]) {
+                    io.to(peerId).emit("room-state", snapshot);
+                }
+                if (!ended.resultsShared) broadcastMeetingNotice(roomCode, "The poll has ended.");
+                schedulePollResults(roomCode);
+                return { ok: true };
+            })
+        );
+
+        // Task 20.2 — One vote per person. Who is voting comes from the identity checked when they joined,
+        // so extra tabs, rejoining or a changed display name never give a second vote.
+        socket.on("cast-vote", async (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const participantKey = socketIdentity[socket.id]?.participantKey;
+            if (!roomCode || !participantKey || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (!checkSocketRateLimit(socket.id, "cast-vote", { max: 10, windowMs: 10000 })) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "RATE_LIMITED",
+                    message: "Please wait a moment before changing your vote again.",
+                });
+            }
+
+            try {
+                const pollId = payload?.pollId;
+                const result = await castPollVote({
+                    meetingId: await getMeetingId(roomCode),
+                    pollId,
+                    participantKey,
+                    name: participants[roomCode]?.[socket.id] || null,
+                    optionIds: payload?.optionIds,
+                });
+                if (result.ok) {
+                    schedulePollResults(roomCode);
+                    // Keep this person's other tabs and devices in step.
+                    for (const sid of connections[roomCode] || []) {
+                        if (socketIdentity[sid]?.participantKey === participantKey) {
+                            io.to(sid).emit("own-vote", { pollId, optionIds: result.optionIds });
+                        }
+                    }
+                }
+                return safeAck(ack, result);
+            } catch (err) {
+                console.error("Failed to record vote:", err);
+                return safeAck(ack, {
+                    ok: false,
+                    code: "SERVER_ERROR",
+                    message: "Something went wrong. Please try again.",
+                });
+            }
         });
 
         socket.on("leave-waiting-room", () => {
@@ -2596,7 +3006,12 @@ const connectToSocket = (server) => {
             delete socketUserIds[socket.id];
             delete timeOnline[socket.id];
             clearSocketRateLimits(socket.id);
+            const participantKey = socketIdentity[socket.id]?.participantKey;
             leaveCurrentMeeting(socket.id, "connection lost");
+            // Per-person limits go once their last connection is gone.
+            if (participantKey && !Object.values(socketIdentity).some((i) => i.participantKey === participantKey)) {
+                clearSocketRateLimits(participantKey);
+            }
         })
     })
 

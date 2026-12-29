@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Maximize2, MicOff, Minimize2, MonitorOff, MonitorUp, MoreVertical, Pin, PinOff, Sparkles, Volume2, ZoomIn, ZoomOut } from "lucide-react";
+import RaisedHandBadge from "./RaisedHandBadge";
+import { TileReactions } from "./Reactions";
 import { initialsOf, tileTintOf } from "../../utils/meetingFormat";
 
 const MENU_ITEM_CLASS =
@@ -13,6 +15,8 @@ export default function VideoTile({
     status,
     isScreenShare = false,
     isSpeaking = false,
+    handRaised = false,
+    reactions = null,
     isPinned = false,
     onTogglePin,
     isSpotlight = false,
@@ -291,7 +295,9 @@ export default function VideoTile({
                     </div>
                 </div>
             )}
+            <TileReactions reactions={reactions} />
             <div className="absolute bottom-3 left-3.5 flex items-center gap-1.5 max-w-[85%] z-10">
+                {handRaised && <RaisedHandBadge />}
                 <span className="text-sm text-white font-medium truncate drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
                     {isScreenShare ? `${displayName} is presenting` : displayName}
                 </span>
