@@ -205,7 +205,7 @@ const createBlackTrack = ({ width = 640, height = 480 } = {}) => {
 // Silent/black stream so peer connections still work in listen-only mode.
 export const createPlaceholderStream = () => new MediaStream([createBlackTrack(), createSilentTrack()]);
 
-export const playArrivalChime = () => {
+const playTones = (tones) => {
     try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) return;
@@ -224,10 +224,14 @@ export const playArrivalChime = () => {
             osc.start(start);
             osc.stop(start + duration);
         };
-        playTone(660, now, 0.14);
-        playTone(880, now + 0.12, 0.2);
+        tones.forEach(([freq, delay, duration]) => playTone(freq, now + delay, duration));
         setTimeout(() => ctx.close().catch(() => {}), 500);
     } catch {
         // Ignore if browser blocks autoplay audio before user interaction.
     }
 };
+
+export const playArrivalChime = () => playTones([[660, 0, 0.14], [880, 0.12, 0.2]]);
+
+// Task 18.2 — Softer, lower chime so hosts can tell a raised hand from a waiting-room arrival.
+export const playHandChime = () => playTones([[523, 0, 0.12], [523, 0.15, 0.22]]);

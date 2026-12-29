@@ -28,7 +28,30 @@ const errorMessageOf = (err) =>
     ? "You appear to be offline. Please try again."
     : "Something went wrong. Please try again shortly.");
 
+const DIALOG_THEME = {
+  heading: "text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1",
+  muted: "text-slate-400",
+  card: "border-slate-700 bg-slate-800/60",
+  cardLabel: "uppercase tracking-wide text-slate-500",
+  input: "bg-slate-800 border-slate-700 text-white placeholder-slate-500 focus:ring-2 focus:ring-emerald-600",
+  primary: "rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold",
+  link: "text-emerald-400 hover:text-emerald-300",
+  linkAlt: "text-sky-400 hover:text-sky-300",
+};
+
+const IN_CALL_THEME = {
+  heading: "text-sm font-medium text-[#e3e3e3]",
+  muted: "text-[#9aa0a6]",
+  card: "border-[#444746] bg-[#282a2c]",
+  cardLabel: "text-[#9aa0a6]",
+  input: "bg-[#282a2c] border-[#444746] text-[#e3e3e3] placeholder-[#9aa0a6] focus:border-[#a8c7fa]",
+  primary: "rounded-full bg-[#a8c7fa] hover:bg-[#c2d7fb] text-[#062e6f] font-medium",
+  link: "text-[#a8c7fa] hover:text-[#c2d7fb]",
+  linkAlt: "text-[#a8c7fa] hover:text-[#c2d7fb]",
+};
+
 // Task 5.6 — Host and co-host controls for entry and participation rules.
+// `embedded` renders only the password controls, for the General tab of the in-call Settings.
 export default function MeetingSettingsPanel({
   isOpen,
   onClose,
@@ -38,7 +61,9 @@ export default function MeetingSettingsPanel({
   hasPassword,
   isHost,
   onSaved,
+  embedded = false,
 }) {
+  const theme = embedded ? IN_CALL_THEME : DIALOG_THEME;
   const { updateMeetingSettings, endMeeting, getMeetingPassword } = useContext(AuthContext);
   const [savingKey, setSavingKey] = useState(null);
   const [error, setError] = useState("");
@@ -211,6 +236,131 @@ export default function MeetingSettingsPanel({
     </label>
   );
 
+  const passwordSection = (
+    <section>
+      <h3 className={theme.heading}>Password</h3>
+      <p className={`text-xs mb-2 ${theme.muted}`}>
+        {hasPassword ? "A password is required to join." : "No password is set."}
+      </p>
+      {hasPassword && (
+        <div className={`mb-3 flex items-center justify-between gap-3 rounded-lg border px-3 py-2 ${theme.card}`}>
+          <div className="min-w-0">
+            <div className={`text-[11px] ${theme.cardLabel}`}>Current password</div>
+            {currentPasswordViewable ? (
+              <div className="font-mono text-sm text-white truncate">
+                {currentPassword === null
+                  ? "Loading..."
+                  : revealCurrent
+                    ? currentPassword
+                    : "•".repeat(Math.min(currentPassword.length, 12))}
+              </div>
+            ) : (
+              <div className="text-xs text-amber-300">
+                Can't be shown. Set a new password to view it here.
+              </div>
+            )}
+          </div>
+          {currentPasswordViewable && currentPassword !== null && (
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => setRevealCurrent((prev) => !prev)}
+                className="text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
+              >
+                {revealCurrent ? "Hide" : "Show"}
+              </button>
+              <button
+                type="button"
+                onClick={handleCopyCurrent}
+                className={`text-xs font-semibold cursor-pointer ${theme.link}`}
+              >
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      <div className="flex gap-2">
+        <div className="relative flex-1">
+          <input
+            type={showPassword ? "text" : "password"}
+            value={password}
+            onChange={(e) => {
+              setPassword(e.target.value);
+              if (passwordError) setPasswordError("");
+            }}
+            placeholder={hasPassword ? "New password" : "4–32 characters"}
+            disabled={savingKey !== null}
+            className={`w-full px-3 py-2 pr-14 border rounded-lg text-sm focus:outline-none ${theme.input}`}
+          />
+          <button
+            type="button"
+            onClick={() => setShowPassword((prev) => !prev)}
+            className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+          >
+            {showPassword ? "Hide" : "Show"}
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={handleSetPassword}
+          disabled={savingKey !== null || !password.trim()}
+          className={`px-4 py-2 disabled:opacity-50 text-sm cursor-pointer ${theme.primary}`}
+        >
+          {savingKey === "password" ? "Saving..." : hasPassword ? "Change" : "Set"}
+        </button>
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2">
+        <button
+          type="button"
+          onClick={() => {
+            setPassword(generateSixDigitPasscode());
+            setShowPassword(true);
+            setPasswordError("");
+          }}
+          disabled={savingKey !== null}
+          className={`text-xs font-semibold cursor-pointer ${theme.link}`}
+        >
+          Generate 6-digit
+        </button>
+        {hasPassword && passcodeLink && (
+          <button
+            type="button"
+            onClick={handleCopyPasscodeLink}
+            disabled={savingKey !== null}
+            className={`text-xs font-semibold cursor-pointer ${theme.linkAlt}`}
+          >
+            {copiedLink ? "Passcode link copied" : "Copy passcode link"}
+          </button>
+        )}
+        {hasPassword && (
+          <button
+            type="button"
+            onClick={handleRemovePassword}
+            disabled={savingKey !== null}
+            className="text-xs font-semibold text-red-400 hover:text-red-300 cursor-pointer"
+          >
+            Remove password
+          </button>
+        )}
+      </div>
+      {passwordError && <p className="mt-1 text-xs text-red-400">{passwordError}</p>}
+    </section>
+  );
+
+  if (embedded) {
+    return (
+      <div>
+        {error && (
+          <p role="alert" className="mb-2 text-xs text-red-400">
+            {error}
+          </p>
+        )}
+        {passwordSection}
+      </div>
+    );
+  }
+
   return (
     <div
       className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
@@ -252,115 +402,7 @@ export default function MeetingSettingsPanel({
             </div>
           )}
 
-          <section>
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1">Password</h3>
-            <p className="text-xs text-slate-400 mb-2">
-              {hasPassword ? "A password is required to join." : "No password is set."}
-            </p>
-            {hasPassword && (
-              <div className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-slate-700 bg-slate-800/60 px-3 py-2">
-                <div className="min-w-0">
-                  <div className="text-[11px] uppercase tracking-wide text-slate-500">Current password</div>
-                  {currentPasswordViewable ? (
-                    <div className="font-mono text-sm text-white truncate">
-                      {currentPassword === null
-                        ? "Loading..."
-                        : revealCurrent
-                          ? currentPassword
-                          : "•".repeat(Math.min(currentPassword.length, 12))}
-                    </div>
-                  ) : (
-                    <div className="text-xs text-amber-300">
-                      Can't be shown. Set a new password to view it here.
-                    </div>
-                  )}
-                </div>
-                {currentPasswordViewable && currentPassword !== null && (
-                  <div className="flex items-center gap-3 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setRevealCurrent((prev) => !prev)}
-                      className="text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
-                    >
-                      {revealCurrent ? "Hide" : "Show"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleCopyCurrent}
-                      className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
-                    >
-                      {copied ? "Copied" : "Copy"}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-            <div className="flex gap-2">
-              <div className="relative flex-1">
-                <input
-                  type={showPassword ? "text" : "password"}
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (passwordError) setPasswordError("");
-                  }}
-                  placeholder={hasPassword ? "New password" : "4–32 characters"}
-                  disabled={savingKey !== null}
-                  className="w-full px-3 py-2 pr-14 bg-slate-800 border border-slate-700 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-                >
-                  {showPassword ? "Hide" : "Show"}
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={handleSetPassword}
-                disabled={savingKey !== null || !password.trim()}
-                className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold cursor-pointer"
-              >
-                {savingKey === "password" ? "Saving..." : hasPassword ? "Change" : "Set"}
-              </button>
-            </div>
-            <div className="mt-2 flex items-center gap-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setPassword(generateSixDigitPasscode());
-                  setShowPassword(true);
-                  setPasswordError("");
-                }}
-                disabled={savingKey !== null}
-                className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
-              >
-                Generate 6-digit
-              </button>
-              {hasPassword && passcodeLink && (
-                <button
-                  type="button"
-                  onClick={handleCopyPasscodeLink}
-                  disabled={savingKey !== null}
-                  className="text-xs font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
-                >
-                  {copiedLink ? "Passcode link copied" : "Copy passcode link"}
-                </button>
-              )}
-              {hasPassword && (
-                <button
-                  type="button"
-                  onClick={handleRemovePassword}
-                  disabled={savingKey !== null}
-                  className="text-xs font-semibold text-red-400 hover:text-red-300 cursor-pointer"
-                >
-                  Remove password
-                </button>
-              )}
-            </div>
-            {passwordError && <p className="mt-1 text-xs text-red-400">{passwordError}</p>}
-          </section>
+          {passwordSection}
 
           <section>
             <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Entry</h3>

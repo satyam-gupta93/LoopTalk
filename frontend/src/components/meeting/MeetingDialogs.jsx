@@ -1,5 +1,6 @@
 import React from "react";
-import { Volume2, X } from "lucide-react";
+import { ChartColumn, Volume2, X } from "lucide-react";
+import RaisedHandBadge from "./RaisedHandBadge";
 
 const OVERLAY_CLASS = "fixed inset-0 z-[80] flex items-center justify-center bg-black/60 backdrop-blur-xs p-4";
 
@@ -167,10 +168,69 @@ export function WaitingRoomAlert({ alert, waitingCount, onAdmit, onView, onDismi
     );
 }
 
-export function NoticeStack({ notices }) {
-    if (notices.length === 0) return null;
+// Task 18.2 — Grouped raised-hand notice for host & co-hosts, shown at the top of the notice stack.
+export function HandAlert({ names, onView, onDismiss }) {
     return (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[70] flex flex-col items-center gap-2 pointer-events-none">
+        <div
+            role="status"
+            className="pointer-events-auto flex items-center gap-2.5 max-w-full pl-3 pr-1.5 py-1.5 rounded-full bg-[#282a2c] border border-[#444746] text-sm text-[#e3e3e3] shadow-lg"
+        >
+            <RaisedHandBadge />
+            <span className="truncate">
+                {names.length === 1 ? `${names[0]} raised their hand` : `${names.length} hands raised`}
+            </span>
+            <button
+                type="button"
+                onClick={onView}
+                className="shrink-0 px-3 py-1 rounded-full text-sm font-medium text-[#a8c7fa] hover:bg-[#333537] transition cursor-pointer"
+            >
+                View
+            </button>
+            <button
+                type="button"
+                onClick={onDismiss}
+                aria-label="Dismiss raised hand notice"
+                className="shrink-0 p-1.5 rounded-full text-[#c4c7c5] hover:text-white hover:bg-[#333537] transition cursor-pointer"
+            >
+                <X className="w-4 h-4" />
+            </button>
+        </div>
+    );
+}
+
+// Task 20.2 — A poll is waiting for this person's vote.
+export function PollAlert({ question, isEnded, onOpen, onDismiss }) {
+    return (
+        <div
+            role="status"
+            className="pointer-events-auto flex items-center gap-2.5 max-w-full sm:max-w-md pl-4 pr-1.5 py-1.5 rounded-full bg-[#282a2c] border border-[#444746] text-sm text-[#e3e3e3] shadow-lg"
+        >
+            <ChartColumn className="w-4 h-4 shrink-0 text-[#a8c7fa]" />
+            <span className="truncate">{isEnded ? "Poll ended" : "New poll"}: {question}</span>
+            <button
+                type="button"
+                onClick={onOpen}
+                className="shrink-0 px-3 py-1 rounded-full text-sm font-medium text-[#a8c7fa] hover:bg-[#333537] transition cursor-pointer"
+            >
+                {isEnded ? "View results" : "Vote"}
+            </button>
+            <button
+                type="button"
+                onClick={onDismiss}
+                aria-label="Dismiss poll notice"
+                className="shrink-0 p-1.5 rounded-full text-[#c4c7c5] hover:text-white hover:bg-[#333537] transition cursor-pointer"
+            >
+                <X className="w-4 h-4" />
+            </button>
+        </div>
+    );
+}
+
+export function NoticeStack({ notices, children = null }) {
+    if (notices.length === 0 && !children) return null;
+    return (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[70] w-max max-w-[calc(100vw-2rem)] flex flex-col items-center gap-2 pointer-events-none">
+            {children}
             {notices.map((notice) => (
                 <div
                     key={notice.id}

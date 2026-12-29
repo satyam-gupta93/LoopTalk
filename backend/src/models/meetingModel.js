@@ -10,6 +10,7 @@ const meetingSettingsSchema = new Schema(
     allowScreenShare: { type: Boolean, default: true },
     allowSelfUnmute: { type: Boolean, default: true },
     allowSelfRename: { type: Boolean, default: true },
+    allowReactions: { type: Boolean, default: true },
     isLocked: { type: Boolean, default: false },
   },
   { _id: false }

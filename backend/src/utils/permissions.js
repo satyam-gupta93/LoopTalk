@@ -17,6 +17,8 @@ export const ACTIONS = Object.freeze({
   CHANGE_SETTINGS: "change-settings",
   MANAGE_WAITING_ROOM: "manage-waiting-room",
   RENAME_PARTICIPANT: "rename-participant",
+  LOWER_HANDS: "lower-hands",
+  MANAGE_POLLS: "manage-polls",
 
   // Host-only actions
   MANAGE_COHOSTS: "manage-cohosts",
@@ -24,6 +26,7 @@ export const ACTIONS = Object.freeze({
   END_MEETING: "end-meeting",
   RESTART_MEETING: "restart-meeting",
   VIEW_ATTENDANCE: "view-attendance",
+  VIEW_POLL_HISTORY: "view-poll-history",
 });
 
 const HOST_ONLY_ACTIONS = new Set([
@@ -32,6 +35,7 @@ const HOST_ONLY_ACTIONS = new Set([
   ACTIONS.END_MEETING,
   ACTIONS.RESTART_MEETING,
   ACTIONS.VIEW_ATTENDANCE,
+  ACTIONS.VIEW_POLL_HISTORY,
 ]);
 
 const PRIVILEGED_ACTIONS = new Set([
@@ -45,6 +49,8 @@ const PRIVILEGED_ACTIONS = new Set([
   ACTIONS.CHANGE_SETTINGS,
   ACTIONS.MANAGE_WAITING_ROOM,
   ACTIONS.RENAME_PARTICIPANT,
+  ACTIONS.LOWER_HANDS,
+  ACTIONS.MANAGE_POLLS,
 ]);
 
 export const canPerformAction = ({
@@ -101,6 +107,7 @@ export const PARTICIPANT_RIGHTS = Object.freeze({
   UNMUTE: "unmute",
   SCREEN_SHARE: "screenShare",
   RENAME: "rename",
+  REACT: "react",
 });
 
 const RIGHT_SETTING_MAP = Object.freeze({
@@ -119,6 +126,10 @@ const RIGHT_SETTING_MAP = Object.freeze({
   [PARTICIPANT_RIGHTS.RENAME]: {
     settingKey: "allowSelfRename",
     message: "The host has disabled renaming.",
+  },
+  [PARTICIPANT_RIGHTS.REACT]: {
+    settingKey: "allowReactions",
+    message: "The host has disabled reactions.",
   },
 });
 

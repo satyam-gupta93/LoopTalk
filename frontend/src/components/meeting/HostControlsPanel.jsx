@@ -13,6 +13,11 @@ const CONTRIBUTOR_TOGGLES = [
         hint: "Let participants post in-call messages.",
     },
     {
+        key: "allowReactions",
+        label: "Send reactions",
+        hint: "Let participants send emoji reactions.",
+    },
+    {
         key: "allowSelfUnmute",
         label: "Turn on their microphone",
         hint: "Turning this off keeps muted participants from unmuting themselves.",
