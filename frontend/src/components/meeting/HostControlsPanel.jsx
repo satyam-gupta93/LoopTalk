@@ -18,6 +18,16 @@ const CONTRIBUTOR_TOGGLES = [
         hint: "Let participants send emoji reactions.",
     },
     {
+        key: "allowQuestions",
+        label: "Ask questions",
+        hint: "Let participants ask questions in Q&A.",
+    },
+    {
+        key: "notesEdit",
+        label: "Edit notes",
+        hint: "Turning this off lets only hosts edit the shared notes.",
+    },
+    {
         key: "allowSelfUnmute",
         label: "Turn on their microphone",
         hint: "Turning this off keeps muted participants from unmuting themselves.",

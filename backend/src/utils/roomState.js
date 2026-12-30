@@ -2,6 +2,8 @@
 // Keyed by normalized meeting code so state never leaks across meetings (Task 6.3)
 // and is cleared when the meeting ends (Task 9.9).
 
+import { createNotes } from "./meetingNotes.js";
+
 const roomStates = new Map();
 
 const createEmptyRoomState = () => ({
@@ -9,6 +11,8 @@ const createEmptyRoomState = () => ({
   spotlight: null,
   raisedHands: [],
   activePoll: null,
+  timer: null, // Task 22.1 — See meetingTimer.js
+  agenda: [], // Task 23.2 — See agenda.js
 });
 
 const normalizeRoomKey = (roomKey) => String(roomKey || "").trim().toLowerCase();
@@ -24,6 +28,22 @@ export const getRoomState = (roomKey) => {
   return state;
 };
 
+// Task 23.1 — The shared notes. Not part of the snapshot, which is sent far too often for a long text.
+export const getRoomNotes = (roomKey) => {
+  const state = getRoomState(roomKey);
+  state.notes ??= createNotes();
+  return state.notes;
+};
+
+// Task 23.3 — What to keep when the meeting ends, or null when nothing was written. Read this just before
+// clearRoomState with nothing awaited in between, so the last edits are included.
+export const getNotesToSave = (roomKey) => {
+  const state = roomStates.get(normalizeRoomKey(roomKey));
+  const text = state?.notes?.text || "";
+  const agenda = (state?.agenda || []).map(({ text: itemText, minutes, done }) => ({ text: itemText, minutes, done }));
+  return text.trim() || agenda.length > 0 ? { text, agenda } : null;
+};
+
 export const getRoomStateSnapshot = (roomKey) => {
   const key = normalizeRoomKey(roomKey);
   const state = key ? roomStates.get(key) : null;
@@ -35,6 +55,10 @@ export const getRoomStateSnapshot = (roomKey) => {
       ? state.raisedHands.map((entry) => ({ ...entry }))
       : [],
     activePoll: state.activePoll ? { ...state.activePoll } : null,
+    timer: state.timer ? { ...state.timer } : null,
+    agenda: state.agenda,
+    // Lets each client count down correctly even when its own clock is wrong.
+    serverNow: Date.now(),
   };
 };
 
@@ -46,6 +70,8 @@ export const updateRoomState = (roomKey, patch = {}) => {
     state.raisedHands = Array.isArray(patch.raisedHands) ? patch.raisedHands : [];
   }
   if ("activePoll" in patch) state.activePoll = patch.activePoll;
+  if ("timer" in patch) state.timer = patch.timer;
+  if ("agenda" in patch) state.agenda = patch.agenda;
   return getRoomStateSnapshot(roomKey);
 };
 

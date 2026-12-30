@@ -235,3 +235,6 @@ export const playArrivalChime = () => playTones([[660, 0, 0.14], [880, 0.12, 0.2
 
 // Task 18.2 — Softer, lower chime so hosts can tell a raised hand from a waiting-room arrival.
 export const playHandChime = () => playTones([[523, 0, 0.12], [523, 0.15, 0.22]]);
+
+// Task 22.2 — Three rising notes when the meeting timer runs out.
+export const playTimerEndSound = () => playTones([[659, 0, 0.18], [784, 0.22, 0.18], [1047, 0.44, 0.45]]);
