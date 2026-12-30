@@ -1,10 +1,4 @@
-import { downloadFile } from "./downloadFile";
-
-const twoDigits = (number) => String(number).padStart(2, "0");
-
-// In the file name, so downloads from a meeting's different sessions don't look the same.
-const fileTime = (date) =>
-    `${date.getFullYear()}-${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())}-${twoDigits(date.getHours())}${twoDigits(date.getMinutes())}`;
+import { downloadFile, fileTime } from "./downloadFile";
 
 // Task 23.3 — The agenda first, with done items ticked, then the notes exactly as they were written.
 export const notesToMarkdown = ({ title, code, endedAt, agenda, text }) => {

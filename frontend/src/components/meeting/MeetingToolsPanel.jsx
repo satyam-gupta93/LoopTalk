@@ -1,5 +1,5 @@
 import React from "react";
-import { ChartColumn, ChevronRight, CircleQuestionMark, NotebookPen, Timer, X } from "lucide-react";
+import { Brush, ChartColumn, ChevronRight, CircleQuestionMark, NotebookPen, Timer, X } from "lucide-react";
 import useCountdown from "../../hooks/useCountdown";
 import { formatTimeLeft } from "../../utils/meetingFormat";
 
@@ -32,6 +32,9 @@ export default function MeetingToolsPanel({
     onOpenTimer,
     canEditNotes,
     onOpenNotes,
+    canDraw,
+    whiteboardLive,
+    onOpenWhiteboard,
     onClose,
 }) {
     const { secondsLeft, status: timerStatus } = useCountdown(timer);
@@ -77,6 +80,13 @@ export default function MeetingToolsPanel({
                     title="Notes"
                     description={canEditNotes ? "Agenda and notes for everyone" : "See the agenda and notes"}
                     onClick={onOpenNotes}
+                />
+                <ToolRow
+                    icon={<Brush className="w-5 h-5 shrink-0 text-[#c4c7c5]" />}
+                    title="Whiteboard"
+                    description={canDraw ? "Draw together on one board" : "See what the host is drawing"}
+                    status={whiteboardLive && "Live"}
+                    onClick={onOpenWhiteboard}
                 />
             </div>
         </div>

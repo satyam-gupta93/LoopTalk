@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Eye, EyeOff, FlipHorizontal2, Maximize2, MicOff, MoreVertical, Pencil, Pin, PinOff } from "lucide-react";
+import useElementSize from "../../hooks/useElementSize";
 import RaisedHandBadge from "./RaisedHandBadge";
 import { TileReactions } from "./Reactions";
 import VideoTile from "./VideoTile";
@@ -52,26 +53,6 @@ const useIsNarrow = () => {
         };
     }, []);
     return narrow;
-};
-
-// Callback ref so the observer re-attaches when the grid container mounts after a layout switch.
-const useElementSize = () => {
-    const [el, setEl] = useState(null);
-    const [size, setSize] = useState({ width: 0, height: 0 });
-    useEffect(() => {
-        if (!el || typeof ResizeObserver === "undefined") return;
-        const observer = new ResizeObserver(([entry]) => {
-            const { width, height } = entry.contentRect;
-            setSize((prev) =>
-                prev.width === Math.round(width) && prev.height === Math.round(height)
-                    ? prev
-                    : { width: Math.round(width), height: Math.round(height) }
-            );
-        });
-        observer.observe(el);
-        return () => observer.disconnect();
-    }, [el]);
-    return [setEl, size];
 };
 
 // Plays a remote stream whose tile is not on screen (another grid page or hidden), so audio never drops.
@@ -298,6 +279,7 @@ export default function VideoStage({
     minimized = false,
     onRestoreMinimized,
     panelOpen = false,
+    besideWhiteboard = false,
 }) {
     const [page, setPage] = useState(0);
     const [gridRef, gridSize] = useElementSize();
@@ -321,11 +303,13 @@ export default function VideoStage({
     const selfPinned = pinnedKey === SELF_KEY;
     const mainIsSelf = Boolean(selfPinned && !spotlightVideo && !hideSelfView);
     // Task 17.7 — Spotlight overrides a viewer's own pin and layout (unless they clicked "Exit spotlight view").
-    const effectiveLayout = spotlightVideo || pinnedVideo || mainIsSelf
+    const chosenLayout = spotlightVideo || pinnedVideo || mainIsSelf
         ? (layout === "speaker" ? "speaker" : "sidebar")
         : layout === "auto"
             ? (screenShareVideo ? "sidebar" : "grid")
             : layout;
+    // Task 24.1 — Beside the whiteboard there is no room for a second column of tiles.
+    const effectiveLayout = besideWhiteboard && chosenLayout === "sidebar" ? "speaker" : chosenLayout;
     // Stage priority: active spotlight > local pin (remote or self) > auto-share > active speaker > first remote camera.
     const mainVideo = mainIsSelf
         ? null
@@ -354,7 +338,7 @@ export default function VideoStage({
     // If people leave and the current page empties, fall back to the last page that still has tiles.
     const currentPage = Math.min(page, pageCount - 1);
     const pageItems = gridItems.slice(currentPage * effectiveTilesPerPage, (currentPage + 1) * effectiveTilesPerPage);
-    const { cols, tileWidth, tileHeight } = fitGrid(pageItems.length, gridSize.width, gridSize.height, isNarrow);
+    const { cols, tileWidth, tileHeight } = fitGrid(pageItems.length, gridSize.width, gridSize.height, isNarrow && !besideWhiteboard);
 
     const handleGridTouchStart = (e) => {
         touchStartXRef.current = e.touches?.[0]?.clientX ?? null;

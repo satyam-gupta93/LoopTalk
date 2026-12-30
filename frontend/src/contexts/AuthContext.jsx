@@ -637,6 +637,16 @@ export const AuthProvider = ({ children }) => {
         return request.data;
     };
 
+    // Without a session id, the newest one.
+    const getMeetingWhiteboard = async (code, sessionId = null) => {
+        const request = await authRequest({
+            method: "get",
+            url: `${server}/api/meetings/${encodeURIComponent(code)}/whiteboard`,
+            params: sessionId ? { session: sessionId } : {},
+        });
+        return request.data;
+    };
+
     // Fresh access token for identifying this user to the meeting socket, or null when signed out.
     const getAccessToken = async () => {
         const secondsLeft = (accessExpiresAtRef.current - Date.now()) / 1000;
@@ -692,6 +702,7 @@ export const AuthProvider = ({ children }) => {
                 getMeetingPolls,
                 getMeetingQuestions,
                 getMeetingNotes,
+                getMeetingWhiteboard,
                 getAccessToken,
             }}
         >

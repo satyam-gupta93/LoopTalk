@@ -16,6 +16,7 @@ const GENERAL_SETTING_TOGGLES = [
     { key: "allowReactions", label: "Send reactions", hint: "Let participants send emoji reactions." },
     { key: "allowQuestions", label: "Ask questions", hint: "Let participants ask questions in Q&A." },
     { key: "notesEdit", label: "Edit notes", hint: "Let participants edit the shared notes." },
+    { key: "whiteboardEdit", label: "Draw on the whiteboard", hint: "Let participants draw on the shared whiteboard." },
     { key: "allowScreenShare", label: "Share their screen", hint: "Let participants present their screen." },
     { key: "allowSelfUnmute", label: "Unmute themselves", hint: "Let muted participants turn their microphone back on." },
     { key: "allowSelfRename", label: "Rename themselves", hint: "Let participants change their display name." },

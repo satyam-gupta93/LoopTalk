@@ -1,5 +1,5 @@
 import React from "react";
-import { ChartColumn, Volume2, X } from "lucide-react";
+import { Brush, ChartColumn, Volume2, X } from "lucide-react";
 import RaisedHandBadge from "./RaisedHandBadge";
 
 const OVERLAY_CLASS = "fixed inset-0 z-[80] flex items-center justify-center bg-black/60 backdrop-blur-xs p-4";
@@ -218,6 +218,37 @@ export function PollAlert({ question, isEnded, onOpen, onDismiss }) {
                 type="button"
                 onClick={onDismiss}
                 aria-label="Dismiss poll notice"
+                className="shrink-0 p-1.5 rounded-full text-[#c4c7c5] hover:text-white hover:bg-[#333537] transition cursor-pointer"
+            >
+                <X className="w-4 h-4" />
+            </button>
+        </div>
+    );
+}
+
+// A host or co-host has the whiteboard open. It never opens by itself for the others.
+export function WhiteboardAlert({ name, onOpen, onDismiss }) {
+    return (
+        <div
+            role="status"
+            className="pointer-events-auto flex items-center gap-2.5 max-w-full sm:max-w-md pl-4 pr-1.5 py-1.5 rounded-full bg-[#282a2c] border border-[#444746] text-sm text-[#e3e3e3] shadow-lg"
+        >
+            <Brush className="w-4 h-4 shrink-0 text-[#a8c7fa]" />
+            <span className="min-w-0 flex">
+                <span className="truncate">{name}</span>
+                <span className="shrink-0 whitespace-pre"> opened the whiteboard</span>
+            </span>
+            <button
+                type="button"
+                onClick={onOpen}
+                className="shrink-0 px-3 py-1 rounded-full text-sm font-medium text-[#a8c7fa] hover:bg-[#333537] transition cursor-pointer"
+            >
+                Open
+            </button>
+            <button
+                type="button"
+                onClick={onDismiss}
+                aria-label="Dismiss whiteboard notice"
                 className="shrink-0 p-1.5 rounded-full text-[#c4c7c5] hover:text-white hover:bg-[#333537] transition cursor-pointer"
             >
                 <X className="w-4 h-4" />

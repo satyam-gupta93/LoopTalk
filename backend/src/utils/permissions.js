@@ -22,6 +22,7 @@ export const ACTIONS = Object.freeze({
   MANAGE_QUESTIONS: "manage-questions",
   MANAGE_TIMER: "manage-timer",
   MANAGE_AGENDA: "manage-agenda",
+  CLEAR_WHITEBOARD: "clear-whiteboard",
 
   // Host-only actions
   MANAGE_COHOSTS: "manage-cohosts",
@@ -32,6 +33,7 @@ export const ACTIONS = Object.freeze({
   VIEW_POLL_HISTORY: "view-poll-history",
   VIEW_QUESTION_HISTORY: "view-question-history",
   VIEW_NOTES_HISTORY: "view-notes-history",
+  VIEW_WHITEBOARD_HISTORY: "view-whiteboard-history",
 });
 
 const HOST_ONLY_ACTIONS = new Set([
@@ -43,6 +45,7 @@ const HOST_ONLY_ACTIONS = new Set([
   ACTIONS.VIEW_POLL_HISTORY,
   ACTIONS.VIEW_QUESTION_HISTORY,
   ACTIONS.VIEW_NOTES_HISTORY,
+  ACTIONS.VIEW_WHITEBOARD_HISTORY,
 ]);
 
 const PRIVILEGED_ACTIONS = new Set([
@@ -61,6 +64,7 @@ const PRIVILEGED_ACTIONS = new Set([
   ACTIONS.MANAGE_QUESTIONS,
   ACTIONS.MANAGE_TIMER,
   ACTIONS.MANAGE_AGENDA,
+  ACTIONS.CLEAR_WHITEBOARD,
 ]);
 
 export const canPerformAction = ({
@@ -121,6 +125,7 @@ export const PARTICIPANT_RIGHTS = Object.freeze({
   ASK: "ask",
   EDIT_NOTES: "editNotes",
   TICK_AGENDA: "tickAgenda",
+  DRAW: "draw",
 });
 
 const RIGHT_SETTING_MAP = Object.freeze({
@@ -156,6 +161,10 @@ const RIGHT_SETTING_MAP = Object.freeze({
   [PARTICIPANT_RIGHTS.TICK_AGENDA]: {
     settingKey: "notesEdit",
     message: "Only the host can tick agenda items.",
+  },
+  [PARTICIPANT_RIGHTS.DRAW]: {
+    settingKey: "whiteboardEdit",
+    message: "Only the host can draw.",
   },
 });
 
