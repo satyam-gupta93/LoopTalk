@@ -14,6 +14,8 @@ const GENERAL_SETTING_TOGGLES = [
     { key: "cameraOffOnEntry", label: "Camera off on entry", hint: "New participants join with their camera off." },
     { key: "allowChat", label: "Send chat messages", hint: "Let participants post in-call messages." },
     { key: "allowReactions", label: "Send reactions", hint: "Let participants send emoji reactions." },
+    { key: "allowQuestions", label: "Ask questions", hint: "Let participants ask questions in Q&A." },
+    { key: "notesEdit", label: "Edit notes", hint: "Let participants edit the shared notes." },
     { key: "allowScreenShare", label: "Share their screen", hint: "Let participants present their screen." },
     { key: "allowSelfUnmute", label: "Unmute themselves", hint: "Let muted participants turn their microphone back on." },
     { key: "allowSelfRename", label: "Rename themselves", hint: "Let participants change their display name." },

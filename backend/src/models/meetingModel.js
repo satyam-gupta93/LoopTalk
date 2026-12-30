@@ -11,6 +11,9 @@ const meetingSettingsSchema = new Schema(
     allowSelfUnmute: { type: Boolean, default: true },
     allowSelfRename: { type: Boolean, default: true },
     allowReactions: { type: Boolean, default: true },
+    allowQuestions: { type: Boolean, default: true },
+    // Task 23.1 — True: everyone can edit the shared notes. False: only host and co-hosts.
+    notesEdit: { type: Boolean, default: true },
     isLocked: { type: Boolean, default: false },
   },
   { _id: false }
@@ -72,6 +75,8 @@ const meetingSchema = new Schema(
     startedAt: { type: Date, default: null },
     endedAt: { type: Date, default: null },
     emptySince: { type: Date, default: null },
+    // Task 21.3 — The question shown above the video. Only counts while that question is still open.
+    highlightedQuestionId: { type: Schema.Types.ObjectId, ref: "Question", default: null },
     settings: {
       type: meetingSettingsSchema,
       default: () => ({}),

@@ -19,6 +19,9 @@ export const ACTIONS = Object.freeze({
   RENAME_PARTICIPANT: "rename-participant",
   LOWER_HANDS: "lower-hands",
   MANAGE_POLLS: "manage-polls",
+  MANAGE_QUESTIONS: "manage-questions",
+  MANAGE_TIMER: "manage-timer",
+  MANAGE_AGENDA: "manage-agenda",
 
   // Host-only actions
   MANAGE_COHOSTS: "manage-cohosts",
@@ -27,6 +30,8 @@ export const ACTIONS = Object.freeze({
   RESTART_MEETING: "restart-meeting",
   VIEW_ATTENDANCE: "view-attendance",
   VIEW_POLL_HISTORY: "view-poll-history",
+  VIEW_QUESTION_HISTORY: "view-question-history",
+  VIEW_NOTES_HISTORY: "view-notes-history",
 });
 
 const HOST_ONLY_ACTIONS = new Set([
@@ -36,6 +41,8 @@ const HOST_ONLY_ACTIONS = new Set([
   ACTIONS.RESTART_MEETING,
   ACTIONS.VIEW_ATTENDANCE,
   ACTIONS.VIEW_POLL_HISTORY,
+  ACTIONS.VIEW_QUESTION_HISTORY,
+  ACTIONS.VIEW_NOTES_HISTORY,
 ]);
 
 const PRIVILEGED_ACTIONS = new Set([
@@ -51,6 +58,9 @@ const PRIVILEGED_ACTIONS = new Set([
   ACTIONS.RENAME_PARTICIPANT,
   ACTIONS.LOWER_HANDS,
   ACTIONS.MANAGE_POLLS,
+  ACTIONS.MANAGE_QUESTIONS,
+  ACTIONS.MANAGE_TIMER,
+  ACTIONS.MANAGE_AGENDA,
 ]);
 
 export const canPerformAction = ({
@@ -108,6 +118,9 @@ export const PARTICIPANT_RIGHTS = Object.freeze({
   SCREEN_SHARE: "screenShare",
   RENAME: "rename",
   REACT: "react",
+  ASK: "ask",
+  EDIT_NOTES: "editNotes",
+  TICK_AGENDA: "tickAgenda",
 });
 
 const RIGHT_SETTING_MAP = Object.freeze({
@@ -130,6 +143,19 @@ const RIGHT_SETTING_MAP = Object.freeze({
   [PARTICIPANT_RIGHTS.REACT]: {
     settingKey: "allowReactions",
     message: "The host has disabled reactions.",
+  },
+  [PARTICIPANT_RIGHTS.ASK]: {
+    settingKey: "allowQuestions",
+    message: "The host has disabled questions.",
+  },
+  [PARTICIPANT_RIGHTS.EDIT_NOTES]: {
+    settingKey: "notesEdit",
+    message: "Only the host can edit notes.",
+  },
+  // Task 23.2 — Follows the notes setting; there is no separate one.
+  [PARTICIPANT_RIGHTS.TICK_AGENDA]: {
+    settingKey: "notesEdit",
+    message: "Only the host can tick agenda items.",
   },
 });
 

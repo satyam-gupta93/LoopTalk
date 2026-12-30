@@ -5,6 +5,8 @@ import MeetingSettingsPanel from '../components/MeetingSettingsPanel';
 import useHandAlert from '../hooks/useHandAlert';
 import useReactions from '../hooks/useReactions';
 import usePolls from '../hooks/usePolls';
+import useQuestions from '../hooks/useQuestions';
+import useTimerSound from '../hooks/useTimerSound';
 import { ScreenReactions } from '../components/meeting/Reactions';
 import { getRoleChangeNotice } from '../components/RoleBadge';
 import { formatMeetingInvite } from '../utils/meetingInvite';
@@ -36,6 +38,11 @@ import ParticipantPanel from '../components/meeting/ParticipantPanel';
 import HostControlsPanel from '../components/meeting/HostControlsPanel';
 import MeetingToolsPanel from '../components/meeting/MeetingToolsPanel';
 import PollsPanel from '../components/meeting/PollsPanel';
+import QuestionsPanel from '../components/meeting/QuestionsPanel';
+import HighlightedQuestion from '../components/meeting/HighlightedQuestion';
+import TimerPanel from '../components/meeting/TimerPanel';
+import NotesPanel from '../components/meeting/NotesPanel';
+import createNotesClient from '../utils/notesClient';
 import InCallSettingsModal from '../components/meeting/InCallSettingsModal';
 import { ConnectionLostScreen, WaitingRoomScreen } from '../components/meeting/MeetingStatusScreens';
 import {
@@ -61,6 +68,8 @@ const EMPTY_ROOM_STATE = {
     spotlight: null,
     raisedHands: [],
     activePoll: null,
+    timer: null,
+    agenda: [],
 };
 
 const LAYOUT_STORAGE_KEY = "looptalk_meeting_layout";
@@ -86,6 +95,7 @@ const loadSavedTilesPerPage = () => {
     }
 };
 const HIDE_REACTIONS_STORAGE_KEY = "looptalk_hide_reactions";
+const TIMER_SOUND_MUTED_STORAGE_KEY = "looptalk_timer_sound_muted";
 const loadSavedFlag = (key) => {
     try {
         return localStorage.getItem(key) === "true";
@@ -150,7 +160,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     // Task 16.8 — Set on reconnect while our share is still live so we re-claim the sharer slot after rejoining.
     const reclaimShareOnJoinRef = useRef(false);
     const [participantAvatars, setParticipantAvatars] = useState({});
-    // Task P.2 — Live room state snapshot (activeSharer, spotlight, raisedHands, activePoll).
+    // Task P.2 — Live room state snapshot (activeSharer, spotlight, raisedHands, activePoll, timer).
     const [roomState, setRoomState] = useState(EMPTY_ROOM_STATE);
     const roomStateRef = useRef(roomState);
     roomStateRef.current = roomState;
@@ -176,6 +186,14 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         setHideNoVideo(next);
         saveLocal(HIDE_NO_VIDEO_STORAGE_KEY, next);
     };
+    // Task 22.2 — Mutes the timer's end sound on this device only.
+    const [timerSoundMuted, setTimerSoundMuted] = useState(() => loadSavedFlag(TIMER_SOUND_MUTED_STORAGE_KEY));
+    const handleToggleTimerSound = () => {
+        const next = !timerSoundMuted;
+        setTimerSoundMuted(next);
+        saveLocal(TIMER_SOUND_MUTED_STORAGE_KEY, next);
+    };
+    useTimerSound(roomState.timer, timerSoundMuted);
     // Task 19.3 — Hides reactions on this screen only; sending still works and others still see them.
     const [hideReactions, setHideReactions] = useState(() => loadSavedFlag(HIDE_REACTIONS_STORAGE_KEY));
     const handleToggleHideReactions = () => {
@@ -234,8 +252,8 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     };
     const [showParticipants, setShowParticipants] = useState(false);
     const [showHostControls, setShowHostControls] = useState(false);
-    const [showPolls, setShowPolls] = useState(false);
-    const [showMeetingTools, setShowMeetingTools] = useState(false);
+    // The open Meeting tools panel: "menu", "polls", "questions", "timer", "notes" or null. Only one is ever open.
+    const [openTool, setOpenTool] = useState(null);
     // Task 12.4 — Live search filter for the participant panel.
     const [participantSearch, setParticipantSearch] = useState("");
     // Task 8.2 / 8.3 — Waiting room queue, arrival alert, and live wait-duration clock (host & co-hosts only).
@@ -260,8 +278,13 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         socketRef,
         activePoll: roomState.activePoll,
         canManage: isPrivileged,
-        panelOpen: showPolls,
+        panelOpen: openTool === "polls",
     });
+    const canAsk = isPrivileged || meetingSettings.allowQuestions !== false;
+    const { setQuestions, highlightedQuestion, setHighlighted, questionsPanelProps } = useQuestions({ socketRef, canAsk, canManage: isPrivileged });
+    // Task 23.1 — Kept here rather than in the panel, so notes stay up to date while it is closed.
+    const [notes] = useState(() => createNotesClient(() => socketRef.current));
+    const canEditNotes = isPrivileged || meetingSettings.notesEdit !== false;
 
     useEffect(() => {
         if (!isPrivileged || waitingList.length === 0) return;
@@ -2024,6 +2047,11 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
 
         'meeting-settings-updated': (payload) => applySettingsUpdate(payload),
 
+        // Task 21.1 — Current settings on join, in case they changed since the pre-join screen loaded.
+        'meeting-settings': (payload) => {
+            if (payload?.settings) setMeetingSettings(payload.settings)
+        },
+
         'chat-blocked': (text) => {
             pushNotice(text || "The host has disabled chat.")
         },
@@ -2045,6 +2073,11 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         // Task 20.1 — Sent to host and co-hosts on join, on role change and after every poll change.
         'polls-updated': (payload) => {
             setPolls(Array.isArray(payload?.polls) ? payload.polls : [])
+        },
+
+        // Task 21.1 — This session's questions, sent on join and after every change.
+        'questions-updated': (payload) => {
+            setQuestions(Array.isArray(payload?.questions) ? payload.questions : [])
         },
 
         // Task 20.2 — This person's own vote, sent on join and whenever they vote from any tab.
@@ -2205,7 +2238,10 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
             if (payload?.role) {
                 setMyRole(payload.role)
             }
+            notes.catchUp()
         },
+
+        'notes-changed': (change) => notes.receive(change),
 
         'chat-message': addMessage,
 
@@ -2224,6 +2260,16 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                 spotlight: snapshot.spotlight ?? null,
                 raisedHands,
                 activePoll: snapshot.activePoll ?? null,
+                // Task 22.1 — Converted to this device's clock, which may differ from the server's.
+                timer: snapshot.timer
+                    ? {
+                        ...snapshot.timer,
+                        endsAt: snapshot.timer.endsAt === null
+                            ? null
+                            : Date.now() + (snapshot.timer.endsAt - snapshot.serverNow),
+                    }
+                    : null,
+                agenda: Array.isArray(snapshot.agenda) ? snapshot.agenda : [],
             });
             noteRaisedHands(raisedHands, myRoleRef.current === "host" || myRoleRef.current === "cohost");
         },
@@ -2420,6 +2466,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const selfMediaStatus = { micOn: Boolean(audio), cameraOn: Boolean(video), screenSharing: Boolean(screen) };
     const participantCount = Math.max(1, Object.keys(participants).length);
     const inCall = !askForUsername && !connectionLost && !waitingMessage;
+    const sidePanelOpen = showParticipants || showModal || Boolean(openTool) || (isPrivileged && showHostControls);
 
     // Task 18.1 — The server's room state decides whose hand is up; rapid repeats are ignored there.
     const raisedHandIds = new Set(roomState.raisedHands.map((entry) => entry.socketId));
@@ -2434,17 +2481,30 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
         setShowParticipants(true);
         setModal(false);
         setShowHostControls(false);
-        setShowPolls(false);
-        setShowMeetingTools(false);
+        setOpenTool(null);
+    };
+    const openToolPanel = (tool) => {
+        setOpenTool(tool);
+        setModal(false);
+        setShowParticipants(false);
+        setShowHostControls(false);
     };
     const handleOpenPolls = () => {
         // A poll waiting for a vote, or new final results, come before a half-written one, which is kept for later.
         if (needsVote || showPollAlert) showPollList();
-        setShowPolls(true);
-        setModal(false);
-        setShowParticipants(false);
-        setShowHostControls(false);
-        setShowMeetingTools(false);
+        openToolPanel("polls");
+    };
+    // Task 22.1 — For the timer and agenda. Resolves to the server's answer, so the panel can show why a change
+    // was refused.
+    const sendToolChange = async (event, payload) => {
+        if (!socketRef.current?.connected) {
+            return { ok: false, message: "You're offline. Try again once you're reconnected." };
+        }
+        try {
+            return await socketRef.current.timeout(8000).emitWithAck(event, payload);
+        } catch {
+            return { ok: false, message: "Something went wrong. Please try again." };
+        }
     };
     const handleToggleHand = () => {
         if (!inCall || !socketRef.current?.connected) return;
@@ -2672,27 +2732,58 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                         />
                     )}
 
-                    {showMeetingTools && !showPolls && (
+                    {openTool === "menu" && (
                         <MeetingToolsPanel
                             canManage={isPrivileged}
                             pollNeedsVote={needsVote}
-                            pollsOpen={showPolls}
                             onOpenPolls={handleOpenPolls}
-                            onClose={() => setShowMeetingTools(false)}
+                            questionCount={questionsPanelProps.questions.length}
+                            onOpenQuestions={() => openToolPanel("questions")}
+                            timer={roomState.timer}
+                            onOpenTimer={() => openToolPanel("timer")}
+                            canEditNotes={canEditNotes}
+                            onOpenNotes={() => openToolPanel("notes")}
+                            onClose={() => setOpenTool(null)}
                         />
                     )}
 
-                    {showPolls && (
+                    {openTool === "polls" && (
                         <PollsPanel
                             {...pollsPanelProps}
-                            onBack={() => {
-                                setShowPolls(false);
-                                setShowMeetingTools(true);
-                            }}
-                            onClose={() => {
-                                setShowPolls(false);
-                                setShowMeetingTools(false);
-                            }}
+                            onBack={() => setOpenTool("menu")}
+                            onClose={() => setOpenTool(null)}
+                        />
+                    )}
+
+                    {openTool === "questions" && (
+                        <QuestionsPanel
+                            {...questionsPanelProps}
+                            onBack={() => setOpenTool("menu")}
+                            onClose={() => setOpenTool(null)}
+                        />
+                    )}
+
+                    {openTool === "timer" && (
+                        <TimerPanel
+                            timer={roomState.timer}
+                            canManage={isPrivileged}
+                            soundMuted={timerSoundMuted}
+                            onToggleSound={handleToggleTimerSound}
+                            onSend={sendToolChange}
+                            onBack={() => setOpenTool("menu")}
+                            onClose={() => setOpenTool(null)}
+                        />
+                    )}
+
+                    {openTool === "notes" && (
+                        <NotesPanel
+                            notes={notes}
+                            agenda={roomState.agenda}
+                            canManage={isPrivileged}
+                            canEdit={canEditNotes}
+                            onSend={sendToolChange}
+                            onBack={() => setOpenTool("menu")}
+                            onClose={() => setOpenTool(null)}
                         />
                     )}
 
@@ -2709,17 +2800,26 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                             waitingCount={isPrivileged ? waitingList.length : 0}
                             handCount={isPrivileged ? roomState.raisedHands.length : 0}
                             participantsOpen={showParticipants}
+                            timer={roomState.timer}
+                            onOpenTimer={() => openToolPanel("timer")}
                             onCopyInvite={handleCopyMeetingInvite}
                             onToggleParticipants={() => {
                                 setShowParticipants((prev) => !prev);
                                 if (!showParticipants) {
                                     setModal(false);
                                     setShowHostControls(false);
-                                    setShowPolls(false);
-                                    setShowMeetingTools(false);
+                                    setOpenTool(null);
                                 }
                             }}
                         />
+                        {highlightedQuestion && (
+                            <HighlightedQuestion
+                                question={highlightedQuestion}
+                                canManage={isPrivileged}
+                                panelOpen={sidePanelOpen}
+                                onClear={() => setHighlighted(highlightedQuestion.id, false, pushNotice)}
+                            />
+                        )}
                         <VideoStage
                             videos={videos}
                             participants={participants}
@@ -2762,7 +2862,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                             onToggleMirrorSelfView={() => setMirrorSelfView((prev) => !prev)}
                             minimized={meetingMinimized}
                             onRestoreMinimized={() => setMeetingMinimized(false)}
-                            panelOpen={showParticipants || showModal || showPolls || showMeetingTools || (isPrivileged && showHostControls)}
+                            panelOpen={sidePanelOpen}
                         />
 
                         {!hideReactions && <ScreenReactions reactions={screenReactions} />}
@@ -2790,8 +2890,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                                 setModal(!showModal);
                                 setShowParticipants(false);
                                 setShowHostControls(false);
-                                setShowPolls(false);
-                                setShowMeetingTools(false);
+                                setOpenTool(null);
                                 setNewMessages(0);
                             }}
                             layout={layout}
@@ -2817,22 +2916,11 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                                 if (!showHostControls) {
                                     setModal(false);
                                     setShowParticipants(false);
-                                    setShowPolls(false);
-                                    setShowMeetingTools(false);
+                                    setOpenTool(null);
                                 }
                             }}
-                            meetingToolsOpen={showMeetingTools || showPolls}
-                            onToggleMeetingTools={() => {
-                                if (showMeetingTools || showPolls) {
-                                    setShowMeetingTools(false);
-                                    setShowPolls(false);
-                                    return;
-                                }
-                                setShowMeetingTools(true);
-                                setModal(false);
-                                setShowParticipants(false);
-                                setShowHostControls(false);
-                            }}
+                            meetingToolsOpen={Boolean(openTool)}
+                            onToggleMeetingTools={() => (openTool ? setOpenTool(null) : openToolPanel("menu"))}
                             pollNeedsVote={needsVote}
                             onOpenSettings={() => setInCallSettingsOpen(true)}
                         />
@@ -2849,8 +2937,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                         setWaitingAlert(null);
                         setShowParticipants(true);
                         setModal(false);
-                        setShowPolls(false);
-                        setShowMeetingTools(false);
+                        setOpenTool(null);
                     }}
                     onDismiss={() => setWaitingAlert(null)}
                 />

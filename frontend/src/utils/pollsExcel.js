@@ -1,3 +1,4 @@
+import { downloadFile } from "./downloadFile";
 import { votePercent } from "./polls";
 
 // Task 20.4 — An .xlsx file opens in Excel already laid out: wide results column, wrapped text and tall rows.
@@ -168,13 +169,4 @@ export const pollsToXlsx = (polls) =>
         ["xl/worksheets/sheet1.xml", sheetXml(polls)],
     ]);
 
-export const downloadPollsExcel = async (code, polls) => {
-    const url = URL.createObjectURL(pollsToXlsx(polls));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `looptalk-polls-${code}.xlsx`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-};
+export const downloadPollsExcel = (code, polls) => downloadFile(pollsToXlsx(polls), `looptalk-polls-${code}.xlsx`);

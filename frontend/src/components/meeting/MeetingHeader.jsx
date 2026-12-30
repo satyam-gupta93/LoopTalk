@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Hand, Info } from "lucide-react";
 import { initialsOf, tileTintOf } from "../../utils/meetingFormat";
+import TimerChip from "./TimerChip";
 
 const formatClock = (date) =>
     date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -34,6 +35,8 @@ export default function MeetingHeader({
     waitingCount = 0,
     handCount = 0,
     participantsOpen = false,
+    timer = null,
+    onOpenTimer,
     onCopyInvite,
     onToggleParticipants,
 }) {
@@ -97,54 +100,57 @@ export default function MeetingHeader({
                     </div>
                 )}
             </div>
-            <button
-                type="button"
-                onClick={onToggleParticipants}
-                aria-label={[
-                    `${participantCount} participants`,
-                    waitingCount > 0 && `${waitingCount} waiting`,
-                    handCount > 0 && `${handCount} ${handCount === 1 ? "hand" : "hands"} raised`,
-                ].filter(Boolean).join(", ")}
-                title="People"
-                className={`relative flex items-center gap-2 h-9 pl-2 pr-3.5 rounded-full border transition cursor-pointer ${
-                    participantsOpen
-                        ? "bg-[#a8c7fa]/20 border-[#a8c7fa]/40 text-[#a8c7fa]"
-                        : "bg-[#1f1f1f] hover:bg-[#333537] border-white/5 text-[#e3e3e3]"
-                }`}
-            >
-                {avatars.length >= 3 ? (
-                    <span className="relative w-7 h-7 shrink-0" aria-hidden="true">
-                        <MiniAvatar person={avatars[0]} sizeClass="w-3.5 h-3.5 text-[8px]" extraClass="absolute top-0 left-1/2 -translate-x-1/2 z-10" />
-                        <MiniAvatar person={avatars[1]} sizeClass="w-3.5 h-3.5 text-[8px]" extraClass="absolute bottom-0 left-0" />
-                        <MiniAvatar person={avatars[2]} sizeClass="w-3.5 h-3.5 text-[8px]" extraClass="absolute bottom-0 right-0" />
-                    </span>
-                ) : avatars.length === 2 ? (
-                    <span className="flex items-center -space-x-1.5 shrink-0" aria-hidden="true">
+            <div className="shrink-0 flex items-center gap-2">
+                <TimerChip timer={timer} onOpen={onOpenTimer} />
+                <button
+                    type="button"
+                    onClick={onToggleParticipants}
+                    aria-label={[
+                        `${participantCount} participants`,
+                        waitingCount > 0 && `${waitingCount} waiting`,
+                        handCount > 0 && `${handCount} ${handCount === 1 ? "hand" : "hands"} raised`,
+                    ].filter(Boolean).join(", ")}
+                    title="People"
+                    className={`relative flex items-center gap-2 h-9 pl-2 pr-3.5 rounded-full border transition cursor-pointer ${
+                        participantsOpen
+                            ? "bg-[#a8c7fa]/20 border-[#a8c7fa]/40 text-[#a8c7fa]"
+                            : "bg-[#1f1f1f] hover:bg-[#333537] border-white/5 text-[#e3e3e3]"
+                    }`}
+                >
+                    {avatars.length >= 3 ? (
+                        <span className="relative w-7 h-7 shrink-0" aria-hidden="true">
+                            <MiniAvatar person={avatars[0]} sizeClass="w-3.5 h-3.5 text-[8px]" extraClass="absolute top-0 left-1/2 -translate-x-1/2 z-10" />
+                            <MiniAvatar person={avatars[1]} sizeClass="w-3.5 h-3.5 text-[8px]" extraClass="absolute bottom-0 left-0" />
+                            <MiniAvatar person={avatars[2]} sizeClass="w-3.5 h-3.5 text-[8px]" extraClass="absolute bottom-0 right-0" />
+                        </span>
+                    ) : avatars.length === 2 ? (
+                        <span className="flex items-center -space-x-1.5 shrink-0" aria-hidden="true">
+                            <MiniAvatar person={avatars[0]} sizeClass="w-5 h-5 text-[10px]" />
+                            <MiniAvatar person={avatars[1]} sizeClass="w-5 h-5 text-[10px]" />
+                        </span>
+                    ) : avatars.length === 1 ? (
                         <MiniAvatar person={avatars[0]} sizeClass="w-5 h-5 text-[10px]" />
-                        <MiniAvatar person={avatars[1]} sizeClass="w-5 h-5 text-[10px]" />
-                    </span>
-                ) : avatars.length === 1 ? (
-                    <MiniAvatar person={avatars[0]} sizeClass="w-5 h-5 text-[10px]" />
-                ) : null}
-                <span className="text-sm font-semibold tabular-nums">{participantCount}</span>
-                {waitingCount > 0 && (
-                    <span
-                        aria-label={`${waitingCount} waiting`}
-                        className="absolute -top-1 -left-1 min-w-5 h-5 px-1 bg-amber-500 text-slate-950 rounded-full flex items-center justify-center text-[11px] font-bold shadow"
-                    >
-                        +{waitingCount}
-                    </span>
-                )}
-                {handCount > 0 && (
-                    <span
-                        aria-hidden="true"
-                        className="-mr-1.5 h-5 px-1.5 shrink-0 bg-[#fdd663] text-[#202124] rounded-full flex items-center justify-center gap-0.5 text-[11px] font-bold tabular-nums"
-                    >
-                        <Hand className="w-3 h-3" />
-                        {handCount}
-                    </span>
-                )}
-            </button>
+                    ) : null}
+                    <span className="text-sm font-semibold tabular-nums">{participantCount}</span>
+                    {waitingCount > 0 && (
+                        <span
+                            aria-label={`${waitingCount} waiting`}
+                            className="absolute -top-1 -left-1 min-w-5 h-5 px-1 bg-amber-500 text-slate-950 rounded-full flex items-center justify-center text-[11px] font-bold shadow"
+                        >
+                            +{waitingCount}
+                        </span>
+                    )}
+                    {handCount > 0 && (
+                        <span
+                            aria-hidden="true"
+                            className="-mr-1.5 h-5 px-1.5 shrink-0 bg-[#fdd663] text-[#202124] rounded-full flex items-center justify-center gap-0.5 text-[11px] font-bold tabular-nums"
+                        >
+                            <Hand className="w-3 h-3" />
+                            {handCount}
+                        </span>
+                    )}
+                </button>
+            </div>
         </div>
     );
 }

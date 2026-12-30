@@ -22,6 +22,14 @@ export const formatWaitDuration = (joinedAt, nowMs) => {
     return `${mins}:${String(rem).padStart(2, "0")}`;
 };
 
+// Task 22.1 — "4:05", or "1:04:05" from an hour up.
+export const formatTimeLeft = (totalSeconds) => {
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = String(totalSeconds % 60).padStart(2, "0");
+    return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
+};
+
 export const formatChatTime = (ts) => {
     try {
         return new Date(ts || Date.now()).toLocaleTimeString([], {
