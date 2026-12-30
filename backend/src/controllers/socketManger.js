@@ -144,6 +144,21 @@ import {
 } from "../utils/agenda.js";
 import { catchUpNotes, editNotes } from "../utils/meetingNotes.js";
 import { saveSessionNotes } from "../utils/sessionNotes.js";
+import { saveSessionWhiteboard } from "../utils/sessionWhiteboards.js";
+import {
+    addStroke,
+    changeStrokes,
+    clearWhiteboard,
+    cutStrokes,
+    duplicateStrokes,
+    editText,
+    eraseStrokes,
+    getWhiteboardForClient,
+    setBackground,
+    readStrokePreview,
+    undoChange,
+    redoChange,
+} from "../utils/whiteboard.js";
 import { isAllowedReaction } from "../utils/reactions.js";
 import {
     castPollVote,
@@ -175,11 +190,15 @@ import {
     getRoomNotes,
     getRoomState,
     getRoomStateSnapshot,
+    getRoomWhiteboard,
+    getWhiteboardToSave,
     isHandRaised,
     lowerAllHands,
     rememberDroppedHand,
     restoreHand,
     setHandRaised,
+    setWhiteboardOpen,
+    setWhiteboardView,
     updateRoomState,
 } from "../utils/roomState.js";
 import jwt from "jsonwebtoken";
@@ -674,6 +693,10 @@ const getGuestFlags = (code) => {
     return flags;
 };
 
+const broadcastRoomState = (code, snapshot) => {
+    for (const peerId of connections[code] || []) ioInstance?.to(peerId).emit("room-state", snapshot);
+};
+
 // Task 7.4 — Broadcast role updates so badges and notices update immediately for everyone.
 const broadcastRoleChange = (code, { socketId, role, notice = null, broadcastNotice = null } = {}) => {
     if (!code || !socketId || !role) return;
@@ -690,6 +713,11 @@ const broadcastRoleChange = (code, { socketId, role, notice = null, broadcastNot
             notice: peerId === socketId ? notice : null,
             broadcastNotice: peerId !== socketId ? broadcastNotice : null,
         });
+    }
+    // Only host and co-hosts can be followed on the whiteboard.
+    if (!isPrivilegedRole(role)) {
+        const { changed, snapshot } = setWhiteboardOpen(key, { socketId, open: false });
+        if (changed) broadcastRoomState(key, snapshot);
     }
     broadcastWaitingHostPresence(key);
     sendWaitingListToSocket(socketId, key);
@@ -888,8 +916,10 @@ const scheduleEmptyRoomEnd = (code) => {
             // Task 20.4 — The active poll ends with the meeting.
             if (ended) {
                 const notes = getNotesToSave(key);
+                const whiteboard = getWhiteboardToSave(key);
                 clearRoomState(key);
                 await saveSessionNotes({ meetingId: ended._id, endedAt: ended.endedAt, notes });
+                await saveSessionWhiteboard({ meetingId: ended._id, endedAt: ended.endedAt, whiteboard });
                 await endActivePollForMeeting(ended._id);
             }
         } catch (err) {
@@ -1015,6 +1045,12 @@ const leaveCurrentMeeting = (socketId, defaultReason = "left") => {
     if (roomStateCleanup.changed && connections[roomCode]?.length > 0) {
         for (const peerId of connections[roomCode]) {
             ioInstance?.to(peerId).emit("room-state", roomStateCleanup.snapshot);
+        }
+    }
+    // Task 24.9 — Text boxes they had placed but not written in yet.
+    if (roomStateCleanup.emptyTextIds?.length > 0) {
+        for (const peerId of connections[roomCode]) {
+            ioInstance?.to(peerId).emit("strokes-changed", { ids: roomStateCleanup.emptyTextIds });
         }
     }
 
@@ -1339,6 +1375,8 @@ const connectToSocket = (server) => {
                     avatarUrl = null;
                 }
             }
+            // They may have left, or the meeting may have ended, during that lookup. The room can already be gone.
+            if (socketRoom[socket.id] !== roomKey) return;
             participantAvatars[roomKey][socket.id] = avatarUrl;
 
             timeOnline[socket.id] = new Date();
@@ -2239,6 +2277,232 @@ const connectToSocket = (server) => {
         socket.on("tick-agenda-item", (payload, ack) =>
             changeAgenda(payload, ack, "tick-agenda-item", tickAgendaItem, { anyone: true })
         );
+
+        // Task 24.1 — Every stroke on the whiteboard so far. Asked for on every join and reconnect.
+        socket.on("get-whiteboard", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (!checkSocketRateLimit(socket.id, "get-whiteboard", { max: 10, windowMs: 10000 })) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "RATE_LIMITED",
+                    message: "Too many requests. Please wait a moment.",
+                });
+            }
+            return safeAck(ack, { ok: true, ...getWhiteboardForClient(getRoomWhiteboard(roomCode)) });
+        });
+
+        // Task 24.1 / 24.2 / 24.7 — One change to the whiteboard by someone who may draw. The sender gets the answer, so only
+        // the others are sent the news.
+        const changeWhiteboard = (payload, ack, { limitKey, max, tooFast, change, event = "strokes-changed", always = false }) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            const rightCheck = checkParticipantRightForSocket(socket.id, roomCode, PARTICIPANT_RIGHTS.DRAW);
+            if (!rightCheck.allowed && !always) {
+                return safeAck(ack, { ok: false, code: rightCheck.code, message: rightCheck.message });
+            }
+            if (!checkSocketRateLimit(socket.id, limitKey, { max, windowMs: 5000 })) {
+                return safeAck(ack, { ok: false, code: "RATE_LIMITED", message: tooFast });
+            }
+
+            // The same after a reconnect, so people can still undo what they drew before it.
+            const ownerKey = socketIdentity[socket.id]?.participantKey || socket.id;
+            const editor = { socketId: socket.id, name: participants[roomCode]?.[socket.id] || "Someone" };
+            const { error, news, answer } = change(getRoomWhiteboard(roomCode), payload || {}, ownerKey, editor);
+            if (error) return safeAck(ack, { ok: false, ...error });
+            if (news) {
+                // `by` is only for showing who draws where; it isn't kept.
+                for (const peerId of connections[roomCode]) {
+                    if (peerId !== socket.id) io.to(peerId).emit(event, { ...news, by: socket.id });
+                }
+            }
+            return safeAck(ack, { ok: true, ...answer });
+        };
+
+        socket.on("draw-stroke", (payload, ack) =>
+            changeWhiteboard(payload, ack, {
+                limitKey: "draw-stroke",
+                max: 50, // quick handwriting is about 5 strokes a second
+                tooFast: "You're drawing too fast. Please wait a moment.",
+                change: addStroke,
+                event: "stroke-drawn",
+            })
+        );
+        socket.on("erase-strokes", (payload, ack) =>
+            changeWhiteboard(payload, ack, {
+                limitKey: "erase-strokes",
+                max: 120, // sent at most every 60 ms while erasing
+                tooFast: "You're erasing too fast. Please wait a moment.",
+                change: eraseStrokes,
+            })
+        );
+        // Erases only parts of pen lines.
+        socket.on("cut-strokes", (payload, ack) =>
+            changeWhiteboard(payload, ack, {
+                limitKey: "cut-strokes",
+                max: 120, // sent at most every 60 ms while erasing
+                tooFast: "You're erasing too fast. Please wait a moment.",
+                change: cutStrokes,
+            })
+        );
+        socket.on("change-strokes", (payload, ack) =>
+            changeWhiteboard(payload, ack, {
+                limitKey: "change-strokes",
+                max: 60, // about 7 a second while an arrow key is held down
+                tooFast: "You're moving things too fast. Please wait a moment.",
+                change: changeStrokes,
+            })
+        );
+        // Tasks 24.8 & 24.9 — Writing in a note or text box. Letting go of one without changing it is always allowed, so none
+        // stay taken when the host turns on view-only.
+        socket.on("edit-text", (payload, ack) =>
+            changeWhiteboard(payload, ack, {
+                limitKey: "edit-text",
+                max: 60, // about 4 a second while typing
+                tooFast: "You're typing too fast. Please wait a moment.",
+                change: editText,
+                always: payload?.done === true && payload.text === undefined,
+            })
+        );
+        socket.on("duplicate-strokes", (payload, ack) =>
+            changeWhiteboard(payload, ack, {
+                limitKey: "duplicate-strokes",
+                max: 20,
+                tooFast: "You're duplicating too fast. Please wait a moment.",
+                change: duplicateStrokes,
+            })
+        );
+        socket.on("undo-stroke", (payload, ack) =>
+            changeWhiteboard(payload, ack, {
+                limitKey: "undo-stroke",
+                max: 40,
+                tooFast: "You're undoing too fast. Please wait a moment.",
+                change: undoChange,
+            })
+        );
+        socket.on("redo-stroke", (payload, ack) =>
+            changeWhiteboard(payload, ack, {
+                limitKey: "redo-stroke",
+                max: 40,
+                tooFast: "You're redoing too fast. Please wait a moment.",
+                change: redoChange,
+            })
+        );
+
+        // The colour and pattern behind the drawing, which everyone shares.
+        socket.on("set-whiteboard-background", (payload, ack) =>
+            changeWhiteboard(payload, ack, {
+                limitKey: "set-whiteboard-background",
+                max: 20,
+                tooFast: "You're changing the background too fast. Please wait a moment.",
+                change: setBackground,
+            })
+        );
+
+        // A host or co-host opened or closed the whiteboard. The others are told, and can follow what they see of it.
+        socket.on("set-whiteboard-open", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (typeof payload?.open !== "boolean") {
+                return safeAck(ack, { ok: false, code: "INVALID_REQUEST", message: "Invalid request." });
+            }
+            if (payload.open && !isPrivilegedRole(participantRoles[roomCode]?.[socket.id])) {
+                return safeAck(ack, { ok: false, code: "FORBIDDEN", message: "Only the host can do this." });
+            }
+            if (!checkSocketRateLimit(socket.id, "set-whiteboard-open", { max: 20, windowMs: 10000 })) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "RATE_LIMITED",
+                    message: "Too many requests. Please wait a moment.",
+                });
+            }
+            const { changed, snapshot } = setWhiteboardOpen(roomCode, {
+                socketId: socket.id,
+                participantKey: socketIdentity[socket.id]?.participantKey,
+                open: payload.open,
+                view: payload.view,
+            });
+            if (changed) broadcastRoomState(roomCode, snapshot);
+            // Not sent when they leave or are no longer co-host, which has its own message.
+            if (changed && !snapshot.whiteboardPresenter) {
+                for (const peerId of connections[roomCode]) {
+                    if (peerId !== socket.id) io.to(peerId).emit("whiteboard-closed", { socketId: socket.id });
+                }
+            }
+            return safeAck(ack, { ok: true });
+        });
+
+        // Where they moved or zoomed to. Nothing is answered; a refused one is followed by another.
+        socket.on("whiteboard-view", (payload) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) return;
+            if (!checkSocketRateLimit(socket.id, "whiteboard-view", { max: 100, windowMs: 5000 })) return;
+            const view = setWhiteboardView(roomCode, socket.id, payload);
+            if (!view) return;
+            for (const peerId of connections[roomCode]) {
+                if (peerId !== socket.id) io.to(peerId).emit("whiteboard-view", { socketId: socket.id, view });
+            }
+        });
+
+        // Task 24.2 — Host or co-host empties the board for everyone.
+        socket.on("clear-whiteboard", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.CLEAR_WHITEBOARD, { ack })) return;
+            if (!checkSocketRateLimit(socket.id, "clear-whiteboard", { max: 5, windowMs: 5000 })) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "RATE_LIMITED",
+                    message: "Too many requests. Please wait a moment.",
+                });
+            }
+
+            const { id } = clearWhiteboard(getRoomWhiteboard(roomCode));
+            for (const peerId of connections[roomCode]) {
+                if (peerId !== socket.id) io.to(peerId).emit("whiteboard-cleared", { id });
+            }
+            logSocketHostAction(socket.id, roomCode, "clear-whiteboard");
+            return safeAck(ack, { ok: true, id });
+        });
+
+        // Task 24.1 — Shows others a line while it is being drawn. Nothing is stored, so a refused one is just dropped.
+        socket.on("preview-stroke", (payload) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) return;
+            // Taking a line back is always allowed, so one cut off by view-only mode disappears at once.
+            const mayDraw = checkParticipantRightForSocket(socket.id, roomCode, PARTICIPANT_RIGHTS.DRAW).allowed;
+            if (!mayDraw && payload?.cancelled !== true) return;
+            if (!checkSocketRateLimit(socket.id, "preview-stroke", { max: 120, windowMs: 5000 })) return;
+            const preview = readStrokePreview(getRoomWhiteboard(roomCode), payload || {});
+            if (!preview) return;
+            for (const peerId of connections[roomCode]) {
+                if (peerId !== socket.id) io.to(peerId).emit("stroke-preview", { ...preview, socketId: socket.id });
+            }
+        });
 
         // Task 18.1 — Anyone in the meeting (guests included) raises or lowers their own hand.
         // The client sends the state it wants, so repeated requests are harmless; at most one change per second.

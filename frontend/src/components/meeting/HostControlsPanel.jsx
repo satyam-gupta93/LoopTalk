@@ -28,6 +28,11 @@ const CONTRIBUTOR_TOGGLES = [
         hint: "Turning this off lets only hosts edit the shared notes.",
     },
     {
+        key: "whiteboardEdit",
+        label: "Draw on the whiteboard",
+        hint: "Turning this off lets participants only view the whiteboard.",
+    },
+    {
         key: "allowSelfUnmute",
         label: "Turn on their microphone",
         hint: "Turning this off keeps muted participants from unmuting themselves.",
