@@ -621,6 +621,22 @@ export const AuthProvider = ({ children }) => {
         return request.data;
     };
 
+    const getMeetingQuestions = async (code) => {
+        const request = await authRequest({
+            method: "get",
+            url: `${server}/api/meetings/${encodeURIComponent(code)}/questions`,
+        });
+        return request.data;
+    };
+
+    const getMeetingNotes = async (code) => {
+        const request = await authRequest({
+            method: "get",
+            url: `${server}/api/meetings/${encodeURIComponent(code)}/notes`,
+        });
+        return request.data;
+    };
+
     // Fresh access token for identifying this user to the meeting socket, or null when signed out.
     const getAccessToken = async () => {
         const secondsLeft = (accessExpiresAtRef.current - Date.now()) / 1000;
@@ -674,6 +690,8 @@ export const AuthProvider = ({ children }) => {
                 hideMeetingFromHistory,
                 getMeetingAttendance,
                 getMeetingPolls,
+                getMeetingQuestions,
+                getMeetingNotes,
                 getAccessToken,
             }}
         >

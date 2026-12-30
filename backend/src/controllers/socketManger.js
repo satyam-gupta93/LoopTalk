@@ -134,6 +134,16 @@ import {
     assertParticipantRight,
 } from "../utils/permissions.js";
 import { recordHostAction } from "../utils/hostActionLog.js";
+import { addMinute, pauseTimer, resetTimer, resumeTimer, startTimer } from "../utils/meetingTimer.js";
+import {
+    addAgendaItem,
+    editAgendaItem,
+    moveAgendaItem,
+    removeAgendaItem,
+    tickAgendaItem,
+} from "../utils/agenda.js";
+import { catchUpNotes, editNotes } from "../utils/meetingNotes.js";
+import { saveSessionNotes } from "../utils/sessionNotes.js";
 import { isAllowedReaction } from "../utils/reactions.js";
 import {
     castPollVote,
@@ -148,8 +158,21 @@ import {
     sharePollResults,
 } from "../utils/polls.js";
 import {
+    QUESTION_LIMIT,
+    QUESTION_RATE_LIMITED,
+    askQuestion,
+    closeQuestion,
+    listQuestions,
+    questionForClient,
+    setHighlight,
+    setUpvote,
+    validateQuestion,
+} from "../utils/questions.js";
+import {
     clearRoomState,
     clearSocketFromRoomState,
+    getNotesToSave,
+    getRoomNotes,
     getRoomState,
     getRoomStateSnapshot,
     isHandRaised,
@@ -569,31 +592,55 @@ const sendPollResults = async (code) => {
     }
 };
 
-// Votes that arrive close together share one update, sent within about a third of a second.
-// Updates run one at a time per meeting, so an older count can never overwrite a newer one.
-const POLL_RESULTS_DELAY_MS = 300;
-const pollResultsJobs = new Map(); // code -> { again }
-
-const schedulePollResults = (code) => {
-    if (!getRoomState(code).activePoll) return;
-    const running = pollResultsJobs.get(code);
-    if (running) {
-        running.again = true;
-        return;
-    }
-    const job = { again: false };
-    pollResultsJobs.set(code, job);
-    setTimeout(async () => {
-        job.again = false;
-        try {
-            await sendPollResults(code);
-        } catch (err) {
-            console.error("Failed to send poll results:", err);
+// Changes that arrive close together share one update, sent within about a third of a second.
+// Updates run one at a time per meeting, so an older list or count can never overwrite a newer one.
+const ROOM_UPDATE_DELAY_MS = 300;
+const createRoomUpdater = (send, label) => {
+    const jobs = new Map(); // code -> { again }
+    const schedule = (code) => {
+        const running = jobs.get(code);
+        if (running) {
+            running.again = true;
+            return;
         }
-        pollResultsJobs.delete(code);
-        if (job.again) schedulePollResults(code);
-    }, POLL_RESULTS_DELAY_MS);
+        const job = { again: false };
+        jobs.set(code, job);
+        setTimeout(async () => {
+            job.again = false;
+            try {
+                await send(code);
+            } catch (err) {
+                console.error(`Failed to send ${label}:`, err);
+            }
+            jobs.delete(code);
+            if (job.again) schedule(code);
+        }, ROOM_UPDATE_DELAY_MS);
+    };
+    return schedule;
 };
+
+const queuePollResults = createRoomUpdater(sendPollResults, "poll results");
+const schedulePollResults = (code) => {
+    if (getRoomState(code).activePoll) queuePollResults(code);
+};
+
+// Task 21.1 — Sends everyone this session's questions, on join and after every change.
+const scheduleQuestions = createRoomUpdater(async (code) => {
+    if (!connections[code]?.length) return;
+    const meetingId = await getMeetingId(code);
+    if (!meetingId) return;
+    const { questions, highlightedId } = await listQuestions(meetingId);
+    for (const sid of connections[code] || []) {
+        const viewer = {
+            viewerKey: socketIdentity[sid]?.participantKey,
+            canSeeVoters: isPrivilegedRole(participantRoles[code]?.[sid]),
+            highlightedId,
+        };
+        ioInstance?.to(sid).emit("questions-updated", {
+            questions: questions.map((question) => questionForClient(question, viewer)),
+        });
+    }
+}, "questions");
 
 // Task 20.2 — Tells someone who just joined or reconnected what they voted. Live room state normally holds
 // the active poll already; after a server restart it is empty, so the poll is put back for everyone.
@@ -648,6 +695,8 @@ const broadcastRoleChange = (code, { socketId, role, notice = null, broadcastNot
     sendWaitingListToSocket(socketId, key);
     sendPolls(key, [socketId]);
     schedulePollResults(key);
+    // Task 21.2 — Only host and co-hosts may see who upvoted.
+    scheduleQuestions(key);
 };
 
 const broadcastMeetingNotice = (code, message) => {
@@ -833,11 +882,14 @@ const scheduleEmptyRoomEnd = (code) => {
         try {
             const ended = await Meeting.findOneAndUpdate(
                 { code: key, status: "live" },
-                { $set: { status: "ended", endedAt: new Date(), emptySince: null } }
-            ).select("_id");
+                { $set: { status: "ended", endedAt: new Date(), emptySince: null } },
+                { new: true }
+            ).select("_id endedAt");
             // Task 20.4 — The active poll ends with the meeting.
             if (ended) {
+                const notes = getNotesToSave(key);
                 clearRoomState(key);
+                await saveSessionNotes({ meetingId: ended._id, endedAt: ended.endedAt, notes });
                 await endActivePollForMeeting(ended._id);
             }
         } catch (err) {
@@ -1234,9 +1286,12 @@ const connectToSocket = (server) => {
 
             // Task 5.5 — Mark meeting live and cancel any pending 5-minute empty timer.
             markMeetingLive(joinCode);
-            loadMeetingIntoCache(joinCode).catch((err) =>
-                console.error("Failed to load meeting settings:", err)
-            );
+            // Task 21.1 — Settings may have changed since this person opened the pre-join or waiting screen.
+            loadMeetingIntoCache(joinCode)
+                .then((entry) => {
+                    if (entry) io.to(socket.id).emit("meeting-settings", { settings: entry.settings });
+                })
+                .catch((err) => console.error("Failed to load meeting settings:", err));
             // Task 5.7 — Record join (or merge reconnect within 30s).
             recordJoin({
                 code: joinCode,
@@ -1336,6 +1391,7 @@ const connectToSocket = (server) => {
                 io.to(socket.id).emit("room-state", getRoomStateSnapshot(roomKey));
             }
             sendOwnVote(roomKey, socket.id);
+            scheduleQuestions(roomKey);
 
             if (check.role === ROLES.HOST) {
                 cancelHostAbsenceTimer(roomKey);
@@ -2040,6 +2096,150 @@ const connectToSocket = (server) => {
             return safeAck(ack, { ok: true, spotlight: snapshot.spotlight });
         });
 
+        // Tasks 22.1 & 22.2 — Host or co-host controls the meeting's one countdown. The rules are in meetingTimer.js.
+        const changeTimer = (ack, action, change) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MANAGE_TIMER, { ack })) return;
+
+            const { timer, details = null, error } = change(getRoomState(roomCode).timer);
+            if (error) return safeAck(ack, { ok: false, ...error });
+            // Undefined means it was already in that state.
+            if (timer !== undefined) {
+                const snapshot = updateRoomState(roomCode, { timer });
+                for (const peerId of connections[roomCode]) {
+                    io.to(peerId).emit("room-state", snapshot);
+                }
+                logSocketHostAction(socket.id, roomCode, action, null, details);
+            }
+            return safeAck(ack, { ok: true });
+        };
+
+        socket.on("start-timer", (payload, ack) =>
+            changeTimer(ack, "start-timer", (timer) => startTimer(timer, payload || {}))
+        );
+        socket.on("pause-timer", (payload, ack) =>
+            changeTimer(ack, "pause-timer", (timer) => pauseTimer(timer, payload || {}))
+        );
+        socket.on("resume-timer", (payload, ack) =>
+            changeTimer(ack, "resume-timer", (timer) => resumeTimer(timer, payload || {}))
+        );
+        socket.on("add-timer-minute", (payload, ack) =>
+            changeTimer(ack, "add-timer-minute", (timer) => addMinute(timer, payload || {}))
+        );
+        socket.on("reset-timer", (payload, ack) =>
+            changeTimer(ack, "reset-timer", (timer) => resetTimer(timer, payload || {}))
+        );
+
+        // Task 23.1 — The current notes, or just the changes this person missed. Asked for on every join and reconnect.
+        socket.on("get-notes", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (!checkSocketRateLimit(socket.id, "get-notes", { max: 10, windowMs: 10000 })) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "RATE_LIMITED",
+                    message: "Too many requests. Please wait a moment.",
+                });
+            }
+            return safeAck(ack, { ok: true, ...catchUpNotes(getRoomNotes(roomCode), payload || {}) });
+        });
+
+        // Task 23.1 — One edit to the shared notes. The sender gets it back like everyone else, which confirms it.
+        socket.on("edit-notes", (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            const rightCheck = checkParticipantRightForSocket(socket.id, roomCode, PARTICIPANT_RIGHTS.EDIT_NOTES);
+            if (!rightCheck.allowed) {
+                return safeAck(ack, { ok: false, code: rightCheck.code, message: rightCheck.message });
+            }
+            // Well above normal typing, which sends at most about 6 a second.
+            if (!checkSocketRateLimit(socket.id, "edit-notes", { max: 60, windowMs: 5000 })) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "RATE_LIMITED",
+                    message: "You're editing too fast. Please wait a moment.",
+                });
+            }
+
+            const { applied, error } = editNotes(getRoomNotes(roomCode), payload || {});
+            if (error) return safeAck(ack, { ok: false, ...error });
+            if (applied) {
+                for (const peerId of connections[roomCode]) {
+                    io.to(peerId).emit("notes-changed", applied);
+                }
+            }
+            return safeAck(ack, { ok: true });
+        });
+
+        // Task 23.2 — One change to the agenda. The rules are in agenda.js. Host and co-hosts manage the items;
+        // `anyone` marks what participants may do too, while notes editing is open to them.
+        const changeAgenda = (payload, ack, action, change, { anyone = false } = {}) => {
+            const roomCode = socketRoom[socket.id];
+            if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (anyone) {
+                const rightCheck = checkParticipantRightForSocket(socket.id, roomCode, PARTICIPANT_RIGHTS.TICK_AGENDA);
+                if (!rightCheck.allowed) {
+                    return safeAck(ack, { ok: false, code: rightCheck.code, message: rightCheck.message });
+                }
+            } else if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MANAGE_AGENDA, { ack })) {
+                return;
+            }
+            if (!checkSocketRateLimit(socket.id, "change-agenda", { max: 30, windowMs: 10000 })) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "RATE_LIMITED",
+                    message: "You're changing the agenda too fast. Please wait a moment.",
+                });
+            }
+
+            const { agenda, error } = change(getRoomState(roomCode).agenda, payload || {});
+            if (error) return safeAck(ack, { ok: false, ...error });
+            // Undefined means there was nothing to change.
+            if (agenda) {
+                const snapshot = updateRoomState(roomCode, { agenda });
+                for (const peerId of connections[roomCode]) {
+                    io.to(peerId).emit("room-state", snapshot);
+                }
+                if (!anyone) logSocketHostAction(socket.id, roomCode, action);
+            }
+            return safeAck(ack, { ok: true });
+        };
+
+        socket.on("add-agenda-item", (payload, ack) => changeAgenda(payload, ack, "add-agenda-item", addAgendaItem));
+        socket.on("edit-agenda-item", (payload, ack) => changeAgenda(payload, ack, "edit-agenda-item", editAgendaItem));
+        socket.on("move-agenda-item", (payload, ack) => changeAgenda(payload, ack, "move-agenda-item", moveAgendaItem));
+        socket.on("remove-agenda-item", (payload, ack) =>
+            changeAgenda(payload, ack, "remove-agenda-item", removeAgendaItem)
+        );
+        socket.on("tick-agenda-item", (payload, ack) =>
+            changeAgenda(payload, ack, "tick-agenda-item", tickAgendaItem, { anyone: true })
+        );
+
         // Task 18.1 — Anyone in the meeting (guests included) raises or lowers their own hand.
         // The client sends the state it wants, so repeated requests are harmless; at most one change per second.
         socket.on("set-hand", (payload, ack) => {
@@ -2151,9 +2351,9 @@ const connectToSocket = (server) => {
             }
         });
 
-        // Task 20.1 — Shared checks for host/co-host poll changes; `change` receives the meeting id.
-        // Every host and co-host then gets the new list, so their panels always match.
-        const changePolls = async (ack, action, change) => {
+        // Task 20.1 — Shared checks for host/co-host changes to polls and questions; `change` receives the
+        // meeting id. `refresh` then sends the new list, so everyone's panels always match.
+        const changeAsHost = async (ack, { permission, action, refresh }, change) => {
             const roomCode = socketRoom[socket.id];
             if (!roomCode || !connections[roomCode]?.includes(socket.id)) {
                 return safeAck(ack, {
@@ -2162,7 +2362,7 @@ const connectToSocket = (server) => {
                     message: "You are not connected to this meeting.",
                 });
             }
-            if (!requireSocketPermission(socket.id, roomCode, ACTIONS.MANAGE_POLLS, { ack })) return;
+            if (!requireSocketPermission(socket.id, roomCode, permission, { ack })) return;
 
             try {
                 const meetingId = await getMeetingId(roomCode);
@@ -2170,8 +2370,8 @@ const connectToSocket = (server) => {
                 const result = await change(meetingId, roomCode);
                 safeAck(ack, result);
                 if (result.ok) logSocketHostAction(socket.id, roomCode, action);
-                // A missing draft means this panel is out of date, so refresh it then too.
-                if (result.ok || result.code === "NOT_FOUND") await sendPollsToPrivileged(roomCode);
+                // A missing draft or closed question means this panel is out of date, so refresh it then too.
+                if (result.ok || ["NOT_FOUND", "QUESTION_CLOSED"].includes(result.code)) await refresh(roomCode);
             } catch (err) {
                 console.error(`Failed to ${action}:`, err);
                 safeAck(ack, {
@@ -2181,6 +2381,9 @@ const connectToSocket = (server) => {
                 });
             }
         };
+
+        const changePolls = (ack, action, change) =>
+            changeAsHost(ack, { permission: ACTIONS.MANAGE_POLLS, action, refresh: sendPollsToPrivileged }, change);
 
         socket.on("save-poll", (payload, ack) =>
             changePolls(ack, "save-poll", (meetingId, roomCode) => {
@@ -2301,6 +2504,120 @@ const connectToSocket = (server) => {
                 });
             }
         });
+
+        // Task 21.1 — Anyone in the meeting can ask a question, unless the host turned questions off.
+        socket.on("ask-question", async (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const participantKey = socketIdentity[socket.id]?.participantKey;
+            if (!roomCode || !participantKey || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            const rightCheck = checkParticipantRightForSocket(socket.id, roomCode, PARTICIPANT_RIGHTS.ASK);
+            if (!rightCheck.allowed) {
+                return safeAck(ack, { ok: false, code: rightCheck.code, message: rightCheck.message });
+            }
+            const { text, error } = validateQuestion(payload?.text);
+            if (error) return safeAck(ack, { ok: false, code: "INVALID_QUESTION", message: error });
+            // Stops several sent at the same moment; askQuestion also counts the saved ones.
+            if (!checkSocketRateLimit(participantKey, "ask-question", QUESTION_LIMIT)) {
+                return safeAck(ack, QUESTION_RATE_LIMITED);
+            }
+
+            try {
+                const result = await askQuestion({
+                    meetingId: await getMeetingId(roomCode),
+                    participantKey,
+                    name: participants[roomCode]?.[socket.id] || null,
+                    text,
+                    anonymous: payload?.anonymous === true,
+                });
+                if (result.ok) scheduleQuestions(roomCode);
+                return safeAck(ack, result);
+            } catch (err) {
+                console.error("Failed to save question:", err);
+                return safeAck(ack, {
+                    ok: false,
+                    code: "SERVER_ERROR",
+                    message: "Something went wrong. Please try again.",
+                });
+            }
+        });
+
+        // Task 21.2 — One upvote per person. `upvoted` is the state they want, so repeats are harmless.
+        socket.on("upvote-question", async (payload, ack) => {
+            const roomCode = socketRoom[socket.id];
+            const participantKey = socketIdentity[socket.id]?.participantKey;
+            if (!roomCode || !participantKey || !connections[roomCode]?.includes(socket.id)) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "NOT_IN_MEETING",
+                    message: "You are not connected to this meeting.",
+                });
+            }
+            if (!checkSocketRateLimit(participantKey, "upvote-question", { max: 20, windowMs: 10000 })) {
+                return safeAck(ack, {
+                    ok: false,
+                    code: "RATE_LIMITED",
+                    message: "You're voting too fast. Please wait a moment.",
+                });
+            }
+
+            try {
+                const result = await setUpvote({
+                    meetingId: await getMeetingId(roomCode),
+                    questionId: payload?.questionId,
+                    participantKey,
+                    name: participants[roomCode]?.[socket.id] || null,
+                    upvoted: payload?.upvoted === true,
+                });
+                // A refusal means this list may be out of date, so refresh it then too.
+                scheduleQuestions(roomCode);
+                return safeAck(ack, result);
+            } catch (err) {
+                console.error("Failed to save upvote:", err);
+                return safeAck(ack, {
+                    ok: false,
+                    code: "SERVER_ERROR",
+                    message: "Something went wrong. Please try again.",
+                });
+            }
+        });
+
+        // Task 21.3 — Host or co-host marks a question answered or dismissed.
+        socket.on("close-question", (payload, ack) =>
+            changeAsHost(
+                ack,
+                {
+                    permission: ACTIONS.MANAGE_QUESTIONS,
+                    action: payload?.status === "dismissed" ? "dismiss-question" : "answer-question",
+                    refresh: scheduleQuestions,
+                },
+                (meetingId) =>
+                    closeQuestion({ meetingId, questionId: payload?.questionId, status: payload?.status })
+            )
+        );
+
+        // Task 21.3 — Host or co-host shows one open question above everyone's video, or takes it down.
+        socket.on("highlight-question", (payload, ack) =>
+            changeAsHost(
+                ack,
+                {
+                    permission: ACTIONS.MANAGE_QUESTIONS,
+                    action: payload?.highlighted === true ? "highlight-question" : "remove-question-highlight",
+                    refresh: scheduleQuestions,
+                },
+                (meetingId) =>
+                    setHighlight({
+                        meetingId,
+                        questionId: payload?.questionId,
+                        highlighted: payload?.highlighted === true,
+                    })
+            )
+        );
 
         socket.on("leave-waiting-room", () => {
             removeFromWaitingRoom(socket.id);

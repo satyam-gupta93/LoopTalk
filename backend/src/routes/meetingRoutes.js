@@ -7,6 +7,8 @@ import {
   getMeetingHistory,
   getMeetingAttendance,
   getMeetingPolls,
+  getMeetingQuestions,
+  getMeetingNotes,
   hideMeetingFromHistory,
   endMeeting,
   restartMeeting,
@@ -44,5 +46,11 @@ MeetingRouter.get("/:code/attendance", requireAuth, getMeetingAttendance);
 
 // Task 20.4 — Host-only results of the meeting's finished polls.
 MeetingRouter.get("/:code/polls", requireAuth, getMeetingPolls);
+
+// Task 21.3 — Host-only list of the questions asked in the meeting.
+MeetingRouter.get("/:code/questions", requireAuth, getMeetingQuestions);
+
+// Task 23.3 — Host-only notes and agenda saved when the meeting ended.
+MeetingRouter.get("/:code/notes", requireAuth, getMeetingNotes);
 
 export default MeetingRouter;
