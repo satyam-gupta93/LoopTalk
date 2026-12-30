@@ -9,6 +9,7 @@ import {
   getMeetingPolls,
   getMeetingQuestions,
   getMeetingNotes,
+  getMeetingWhiteboard,
   hideMeetingFromHistory,
   endMeeting,
   restartMeeting,
@@ -52,5 +53,8 @@ MeetingRouter.get("/:code/questions", requireAuth, getMeetingQuestions);
 
 // Task 23.3 — Host-only notes and agenda saved when the meeting ended.
 MeetingRouter.get("/:code/notes", requireAuth, getMeetingNotes);
+
+// Task 24.3 — Host-only whiteboard saved when the meeting ended.
+MeetingRouter.get("/:code/whiteboard", requireAuth, getMeetingWhiteboard);
 
 export default MeetingRouter;

@@ -14,6 +14,8 @@ const meetingSettingsSchema = new Schema(
     allowQuestions: { type: Boolean, default: true },
     // Task 23.1 — True: everyone can edit the shared notes. False: only host and co-hosts.
     notesEdit: { type: Boolean, default: true },
+    // Task 24.1 — True: everyone can draw on the whiteboard. False: only host and co-hosts.
+    whiteboardEdit: { type: Boolean, default: true },
     isLocked: { type: Boolean, default: false },
   },
   { _id: false }

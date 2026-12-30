@@ -125,8 +125,8 @@ const deviceButtonClass = (on) =>
         ? "bg-[#333537] hover:bg-[#444746] text-[#e3e3e3]"
         : "bg-[#ea4335] hover:bg-[#d93025] text-white";
 
-// Task 20.2 — Dot shown until this person has voted on the active poll.
-const PollBadge = ({ className = "" }) => (
+// Task 20.2 — Dot shown until this person has voted on the active poll, or while the host has the whiteboard open.
+const ToolsBadge = ({ className = "" }) => (
     <span
         aria-hidden="true"
         className={`absolute top-0.5 right-0.5 w-3 h-3 rounded-full bg-[#a8c7fa] border-2 border-[#1f1f1f] ${className}`}
@@ -159,6 +159,7 @@ export default function ControlBar({
     meetingToolsOpen = false,
     onToggleMeetingTools,
     pollNeedsVote = false,
+    whiteboardLive = false,
     onOpenSettings,
     layout = "auto",
     onChangeLayout,
@@ -179,6 +180,9 @@ export default function ControlBar({
     const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
     const [adjustViewOpen, setAdjustViewOpen] = useState(false);
     const barRef = useRef(null);
+    let toolsStatus = "";
+    if (pollNeedsVote) toolsStatus = "Vote now";
+    else if (whiteboardLive) toolsStatus = "Whiteboard live";
 
     useEffect(() => {
         if (!layoutMenuOpen) return;
@@ -308,7 +312,7 @@ export default function ControlBar({
                             className={`relative ${ROUND_BUTTON_CLASS} w-9 sm:w-10 ${toggleButtonClass(layoutMenuOpen)}`}
                         >
                             <MoreVertical className={ICON_CLASS} />
-                            {pollNeedsVote && <PollBadge className="md:hidden" />}
+                            {toolsStatus && <ToolsBadge className="md:hidden" />}
                         </button>
                         {layoutMenuOpen && (
                             <div
@@ -354,7 +358,7 @@ export default function ControlBar({
                                     >
                                         <Grid3x3 className="w-4 h-4 text-[#c4c7c5] shrink-0" />
                                         Meeting tools
-                                        {pollNeedsVote && <span className="ml-auto text-xs font-medium text-[#a8c7fa]">Vote now</span>}
+                                        {toolsStatus && <span className="ml-auto text-xs font-medium text-[#a8c7fa]">{toolsStatus}</span>}
                                     </button>
                                 )}
                                 {onToggleFullscreen && (
@@ -443,13 +447,13 @@ export default function ControlBar({
                             onToggleMeetingTools();
                         }}
                         title="Meeting tools"
-                        aria-label={pollNeedsVote ? "Meeting tools, vote now" : "Meeting tools"}
+                        aria-label={toolsStatus ? `Meeting tools, ${toolsStatus.toLowerCase()}` : "Meeting tools"}
                         aria-pressed={meetingToolsOpen}
                         // ROUND_BUTTON_CLASS sets `flex`, so narrow screens need the stronger max-md rule.
                         className={`relative ${ROUND_BUTTON_CLASS} max-md:hidden ${sideButtonClass(meetingToolsOpen)}`}
                     >
                         <Grid3x3 className={ICON_CLASS} />
-                        {pollNeedsVote && <PollBadge />}
+                        {toolsStatus && <ToolsBadge />}
                     </button>
                 )}
 

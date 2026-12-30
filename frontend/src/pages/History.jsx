@@ -2,6 +2,7 @@ import React, { useContext, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   ArrowRight,
+  Brush,
   Calendar,
   ChartColumn,
   Check,
@@ -24,6 +25,7 @@ import AttendanceModal from "../components/AttendanceModal";
 import PollHistoryModal from "../components/PollHistoryModal";
 import QuestionHistoryModal from "../components/QuestionHistoryModal";
 import NotesHistoryModal from "../components/NotesHistoryModal";
+import WhiteboardHistoryModal from "../components/WhiteboardHistoryModal";
 
 const PAGE_SIZE = 10;
 
@@ -93,6 +95,7 @@ function History() {
   const [pollsCode, setPollsCode] = useState(null);
   const [questionsCode, setQuestionsCode] = useState(null);
   const [notesCode, setNotesCode] = useState(null);
+  const [whiteboardCode, setWhiteboardCode] = useState(null);
   const navigate = useNavigate();
 
   // Fetch page 1 immediately whenever filter or search changes.
@@ -220,7 +223,7 @@ function History() {
           <div className="mb-6">
             <h1 className="text-4xl font-bold mb-2 text-white">Meeting History</h1>
             <p className="text-slate-400">
-              Revisit, rejoin, share, or view attendance, polls, questions, and notes for your meetings
+              Revisit, rejoin, share, or view attendance, polls, questions, notes, and whiteboards for your meetings
             </p>
           </div>
 
@@ -417,6 +420,14 @@ function History() {
                             <NotebookPen className="w-4 h-4" />
                             View notes
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => setWhiteboardCode(meeting.code)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-sm font-medium transition cursor-pointer"
+                          >
+                            <Brush className="w-4 h-4" />
+                            View whiteboard
+                          </button>
                         </>
                       )}
 
@@ -476,6 +487,9 @@ function History() {
       <PollHistoryModal meetingCode={pollsCode} onClose={() => setPollsCode(null)} />
       <QuestionHistoryModal meetingCode={questionsCode} onClose={() => setQuestionsCode(null)} />
       <NotesHistoryModal meetingCode={notesCode} onClose={() => setNotesCode(null)} />
+      {whiteboardCode && (
+        <WhiteboardHistoryModal meetingCode={whiteboardCode} onClose={() => setWhiteboardCode(null)} />
+      )}
     </div>
   );
 }

@@ -7,8 +7,9 @@ import { generateMeetingCode, MEETING_CODE_REGEX } from "../utils/meetingCode.js
 import { closeAllOpenVisitsForMeeting } from "../utils/attendance.js";
 import { endActivePollForMeeting, listEndedPolls } from "../utils/polls.js";
 import { archiveQuestions, listSavedQuestions } from "../utils/questions.js";
-import { getNotesToSave } from "../utils/roomState.js";
+import { getNotesToSave, getWhiteboardToSave } from "../utils/roomState.js";
 import { listSessionNotes, saveSessionNotes } from "../utils/sessionNotes.js";
+import { readSessionWhiteboards, saveSessionWhiteboard } from "../utils/sessionWhiteboards.js";
 import { signGuestPass, validateGuestName } from "../utils/guestPass.js";
 import { resolveRole } from "../utils/roles.js";
 import { ACTIONS, assertPermission } from "../utils/permissions.js";
@@ -39,6 +40,7 @@ const SETTING_KEYS = [
   "allowReactions",
   "allowQuestions",
   "notesEdit",
+  "whiteboardEdit",
   "isLocked",
 ];
 
@@ -54,6 +56,7 @@ const SETTING_LABELS = {
   allowReactions: "reactions",
   allowQuestions: "questions",
   notesEdit: "participants editing notes",
+  whiteboardEdit: "participants drawing on the whiteboard",
 };
 
 const publicSettings = (settings = {}) =>
@@ -61,7 +64,7 @@ const publicSettings = (settings = {}) =>
     SETTING_KEYS.map((key) => [
       key,
       settings[key] === undefined
-        ? ["allowGuests", "allowChat", "allowScreenShare", "allowSelfUnmute", "allowSelfRename", "allowReactions", "allowQuestions", "notesEdit"].includes(key)
+        ? ["allowGuests", "allowChat", "allowScreenShare", "allowSelfUnmute", "allowSelfRename", "allowReactions", "allowQuestions", "notesEdit", "whiteboardEdit"].includes(key)
         : Boolean(settings[key]),
     ])
   );
@@ -396,10 +399,12 @@ export const endMeeting = async (req, res) => {
     await meeting.save();
 
     await closeAllOpenVisitsForMeeting(meeting._id, "meeting ended");
-    // Task 23.3 — The broadcast clears the room, so the notes are read right before it.
+    // Tasks 23.3 & 24.3 — The broadcast clears the room, so the notes and whiteboard are read right before it.
     const notes = getNotesToSave(meeting.code);
+    const whiteboard = getWhiteboardToSave(meeting.code);
     broadcastMeetingEnded(meeting.code);
     await saveSessionNotes({ meetingId: meeting._id, endedAt: meeting.endedAt, notes });
+    await saveSessionWhiteboard({ meetingId: meeting._id, endedAt: meeting.endedAt, whiteboard });
     // Task 20.4 — After the broadcast, when nobody is left inside to launch another poll.
     await endActivePollForMeeting(meeting._id, meeting.endedAt).catch((err) =>
       console.error("Failed to end the active poll:", err)
@@ -977,6 +982,62 @@ export const getMeetingNotes = async (req, res) => {
     });
   } catch (error) {
     console.error("Get meeting notes error:", error);
+    return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Something went wrong. Please try again shortly.",
+    });
+  }
+};
+
+// Task 24.3 — Host-only whiteboard from when the meeting ended. A restarted meeting has several; `?session=` picks one.
+export const getMeetingWhiteboard = async (req, res) => {
+  try {
+    const rawCode = String(req.params.code || "").trim().toLowerCase();
+    if (!MEETING_CODE_REGEX.test(rawCode)) {
+      return res.status(httpStatus.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid meeting code.",
+      });
+    }
+
+    const meeting = await Meeting.findOne({ code: rawCode }).select("_id code title hostId");
+    if (!meeting) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        message: "Meeting not found",
+      });
+    }
+
+    const actorRole = getMeetingRole(meeting, req.user._id);
+    const perm = assertPermission({ actorRole, action: ACTIONS.VIEW_WHITEBOARD_HISTORY });
+    if (!perm.allowed) {
+      return res.status(httpStatus.FORBIDDEN).json({
+        success: false,
+        code: perm.code,
+        message: perm.message,
+      });
+    }
+
+    const sessionId = typeof req.query.session === "string" ? req.query.session : "";
+    const { sessions, board } = await readSessionWhiteboards(meeting._id, sessionId);
+    if (sessionId && !board) {
+      return res.status(httpStatus.NOT_FOUND).json({
+        success: false,
+        message: "Whiteboard not found",
+      });
+    }
+
+    return res.status(httpStatus.OK).json({
+      success: true,
+      meeting: {
+        code: meeting.code,
+        title: meeting.title || "LoopTalk meeting",
+      },
+      sessions,
+      board,
+    });
+  } catch (error) {
+    console.error("Get meeting whiteboard error:", error);
     return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
       success: false,
       message: "Something went wrong. Please try again shortly.",

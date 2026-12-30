@@ -43,6 +43,8 @@ import HighlightedQuestion from '../components/meeting/HighlightedQuestion';
 import TimerPanel from '../components/meeting/TimerPanel';
 import NotesPanel from '../components/meeting/NotesPanel';
 import createNotesClient from '../utils/notesClient';
+import WhiteboardPanel from '../components/meeting/WhiteboardPanel';
+import createWhiteboardClient from '../utils/whiteboardClient';
 import InCallSettingsModal from '../components/meeting/InCallSettingsModal';
 import { ConnectionLostScreen, WaitingRoomScreen } from '../components/meeting/MeetingStatusScreens';
 import {
@@ -53,6 +55,7 @@ import {
     HandAlert,
     NoticeStack,
     PollAlert,
+    WhiteboardAlert,
     PresenterBanner,
     ReconnectingBanner,
     ScreenShareBlockedDialog,
@@ -70,7 +73,11 @@ const EMPTY_ROOM_STATE = {
     activePoll: null,
     timer: null,
     agenda: [],
+    whiteboardPresenter: null,
 };
+
+// How long "opened the whiteboard" stays. After that, the dot on Meeting tools still shows it.
+const WHITEBOARD_ALERT_MS = 15000;
 
 const LAYOUT_STORAGE_KEY = "looptalk_meeting_layout";
 const VALID_LAYOUTS = new Set(["auto", "grid", "speaker", "sidebar"]);
@@ -252,7 +259,8 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     };
     const [showParticipants, setShowParticipants] = useState(false);
     const [showHostControls, setShowHostControls] = useState(false);
-    // The open Meeting tools panel: "menu", "polls", "questions", "timer", "notes" or null. Only one is ever open.
+    // The open Meeting tools panel: "menu", "polls", "questions", "timer", "notes", "whiteboard" or null.
+    // Only one is ever open.
     const [openTool, setOpenTool] = useState(null);
     // Task 12.4 — Live search filter for the participant panel.
     const [participantSearch, setParticipantSearch] = useState("");
@@ -285,6 +293,29 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     // Task 23.1 — Kept here rather than in the panel, so notes stay up to date while it is closed.
     const [notes] = useState(() => createNotesClient(() => socketRef.current));
     const canEditNotes = isPrivileged || meetingSettings.notesEdit !== false;
+    // Task 24.1 — Kept here for the same reason as the notes.
+    const [whiteboard] = useState(() => createWhiteboardClient(() => socketRef.current));
+    const canDraw = isPrivileged || meetingSettings.whiteboardEdit !== false;
+    const whiteboardOpen = openTool === "whiteboard";
+    // The host or co-host whose whiteboard the others follow, and whether that is someone else.
+    const { whiteboardPresenter } = roomState;
+    const whiteboardLive = Boolean(whiteboardPresenter && whiteboardPresenter.socketId !== socketIdRef.current);
+    const whiteboardSince = whiteboardPresenter?.since || null;
+    const [seenWhiteboardSince, setSeenWhiteboardSince] = useState(null);
+    const showWhiteboardAlert = whiteboardLive && !whiteboardOpen && seenWhiteboardSince !== whiteboardSince;
+    useEffect(() => {
+        whiteboard.setPresenting(isPrivileged && whiteboardOpen);
+    }, [whiteboard, isPrivileged, whiteboardOpen]);
+    useEffect(() => {
+        if (!whiteboardSince) return undefined;
+        const markSeen = () => setSeenWhiteboardSince(whiteboardSince);
+        if (whiteboardOpen) {
+            markSeen();
+            return undefined;
+        }
+        const id = setTimeout(markSeen, WHITEBOARD_ALERT_MS);
+        return () => clearTimeout(id);
+    }, [whiteboardSince, whiteboardOpen]);
 
     useEffect(() => {
         if (!isPrivileged || waitingList.length === 0) return;
@@ -2027,6 +2058,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const exitMeeting = (rejection) => {
         teardownCall();
         setRoomState(EMPTY_ROOM_STATE);
+        whiteboard.receivePresenter(null);
         setReconnecting(false);
         setConnectionLost(false);
         onJoinRejectedRef.current?.(rejection);
@@ -2239,9 +2271,20 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                 setMyRole(payload.role)
             }
             notes.catchUp()
+            whiteboard.catchUp()
         },
 
         'notes-changed': (change) => notes.receive(change),
+
+        'stroke-drawn': (stroke) => whiteboard.receiveStroke(stroke),
+        'stroke-preview': (preview) => whiteboard.receivePreview(preview),
+        'strokes-changed': (payload) => whiteboard.receiveChange(payload),
+        'whiteboard-cleared': (payload) => whiteboard.receiveCleared(payload),
+        'whiteboard-view': (payload) => whiteboard.receiveView(payload),
+        // Our own board stays open, so nobody is interrupted while drawing.
+        'whiteboard-closed': ({ socketId } = {}) => {
+            if (whiteboardOpen) pushNotice(`${participantsRef.current[socketId] || "The host"} closed the whiteboard`);
+        },
 
         'chat-message': addMessage,
 
@@ -2270,7 +2313,9 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                     }
                     : null,
                 agenda: Array.isArray(snapshot.agenda) ? snapshot.agenda : [],
+                whiteboardPresenter: snapshot.whiteboardPresenter ?? null,
             });
+            whiteboard.receivePresenter(snapshot.whiteboardPresenter);
             noteRaisedHands(raisedHands, myRoleRef.current === "host" || myRoleRef.current === "cohost");
         },
 
@@ -2307,6 +2352,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                 pushNotice(`${departingName || "Participant"} left, so they were unpinned.`);
             }
             removeRemoteVideo(id)
+            whiteboard.peerLeft(id)
             const withoutId = (prev) => {
                 const updated = { ...prev };
                 delete updated[id];
@@ -2466,7 +2512,8 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
     const selfMediaStatus = { micOn: Boolean(audio), cameraOn: Boolean(video), screenSharing: Boolean(screen) };
     const participantCount = Math.max(1, Object.keys(participants).length);
     const inCall = !askForUsername && !connectionLost && !waitingMessage;
-    const sidePanelOpen = showParticipants || showModal || Boolean(openTool) || (isPrivileged && showHostControls);
+    // The whiteboard isn't a side panel; it takes its own place beside the video.
+    const sidePanelOpen = showParticipants || showModal || Boolean(openTool && !whiteboardOpen) || (isPrivileged && showHostControls);
 
     // Task 18.1 — The server's room state decides whose hand is up; rapid repeats are ignored there.
     const raisedHandIds = new Set(roomState.raisedHands.map((entry) => entry.socketId));
@@ -2743,6 +2790,9 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                             onOpenTimer={() => openToolPanel("timer")}
                             canEditNotes={canEditNotes}
                             onOpenNotes={() => openToolPanel("notes")}
+                            canDraw={canDraw}
+                            whiteboardLive={whiteboardLive}
+                            onOpenWhiteboard={() => openToolPanel("whiteboard")}
                             onClose={() => setOpenTool(null)}
                         />
                     )}
@@ -2820,54 +2870,70 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                                 onClear={() => setHighlighted(highlightedQuestion.id, false, pushNotice)}
                             />
                         )}
-                        <VideoStage
-                            videos={videos}
-                            participants={participants}
-                            participantMediaStatus={participantMediaStatus}
-                            participantAvatars={participantAvatars}
-                            participantRoles={participantRoles}
-                            guestFlags={guestFlags}
-                            localVideoRef={localVideoref}
-                            self={{
-                                id: socketIdRef.current,
-                                name: username,
-                                avatar: userData?.avatar,
-                                role: myRole,
-                                isGuest: Boolean(guest),
-                                ...selfMediaStatus,
-                            }}
-                            canRename={canRename}
-                            onRenameSelf={handleRenameSelf}
-                            isPrivileged={isPrivileged}
-                            isHost={isHost}
-                            onStopScreenShare={handleStopScreenShare}
-                            layout={layout}
-                            activeSpeakerId={activeSpeakerId}
-                            speakingIds={speakingIds}
-                            raisedHandIds={raisedHandIds}
-                            reactions={hideReactions ? [] : tileReactions}
-                            tilesPerPage={tilesPerPage}
-                            hideNoVideo={hideNoVideo}
-                            pinnedKey={pinnedTile?.key || null}
-                            onTogglePin={handleTogglePin}
-                            spotlightSocketId={roomState.spotlight?.socketId || null}
-                            spotlightDismissed={spotlightDismissed}
-                            onExitSpotlight={() => setDismissedSpotlightKey(currentSpotlightKey)}
-                            onSetSpotlight={handleSetSpotlight}
-                            onRemoveSpotlight={handleRemoveSpotlight}
-                            hideSelfView={hideSelfView}
-                            onShowSelfView={() => setHideSelfView(false)}
-                            mirrorSelfView={mirrorSelfView}
-                            onHideSelfView={() => setHideSelfView(true)}
-                            onToggleMirrorSelfView={() => setMirrorSelfView((prev) => !prev)}
-                            minimized={meetingMinimized}
-                            onRestoreMinimized={() => setMeetingMinimized(false)}
-                            panelOpen={sidePanelOpen}
-                        />
+                        <div className={`flex-1 min-h-0 flex flex-col ${whiteboardOpen ? "lg:flex-row" : ""}`}>
+                            {whiteboardOpen && (
+                                <WhiteboardPanel
+                                    board={whiteboard}
+                                    meetingCode={meetingCode}
+                                    names={participants}
+                                    canDraw={canDraw}
+                                    canClear={isPrivileged}
+                                    onBack={() => setOpenTool("menu")}
+                                    onClose={() => setOpenTool(null)}
+                                />
+                            )}
+                            <div className={`flex-1 min-w-0 min-h-0 flex flex-col ${whiteboardOpen ? "lg:flex-none lg:w-72" : ""}`}>
+                                <VideoStage
+                                    videos={videos}
+                                    participants={participants}
+                                    participantMediaStatus={participantMediaStatus}
+                                    participantAvatars={participantAvatars}
+                                    participantRoles={participantRoles}
+                                    guestFlags={guestFlags}
+                                    localVideoRef={localVideoref}
+                                    self={{
+                                        id: socketIdRef.current,
+                                        name: username,
+                                        avatar: userData?.avatar,
+                                        role: myRole,
+                                        isGuest: Boolean(guest),
+                                        ...selfMediaStatus,
+                                    }}
+                                    canRename={canRename}
+                                    onRenameSelf={handleRenameSelf}
+                                    isPrivileged={isPrivileged}
+                                    isHost={isHost}
+                                    onStopScreenShare={handleStopScreenShare}
+                                    layout={layout}
+                                    activeSpeakerId={activeSpeakerId}
+                                    speakingIds={speakingIds}
+                                    raisedHandIds={raisedHandIds}
+                                    reactions={hideReactions ? [] : tileReactions}
+                                    tilesPerPage={tilesPerPage}
+                                    hideNoVideo={hideNoVideo}
+                                    pinnedKey={pinnedTile?.key || null}
+                                    onTogglePin={handleTogglePin}
+                                    spotlightSocketId={roomState.spotlight?.socketId || null}
+                                    spotlightDismissed={spotlightDismissed}
+                                    onExitSpotlight={() => setDismissedSpotlightKey(currentSpotlightKey)}
+                                    onSetSpotlight={handleSetSpotlight}
+                                    onRemoveSpotlight={handleRemoveSpotlight}
+                                    hideSelfView={hideSelfView}
+                                    onShowSelfView={() => setHideSelfView(false)}
+                                    mirrorSelfView={mirrorSelfView}
+                                    onHideSelfView={() => setHideSelfView(true)}
+                                    onToggleMirrorSelfView={() => setMirrorSelfView((prev) => !prev)}
+                                    minimized={meetingMinimized}
+                                    onRestoreMinimized={() => setMeetingMinimized(false)}
+                                    panelOpen={sidePanelOpen}
+                                    besideWhiteboard={whiteboardOpen}
+                                />
+                            </div>
+                        </div>
 
                         {!hideReactions && <ScreenReactions reactions={screenReactions} />}
 
-                        {screen && <ScreenSharePreview stream={screenShareStream} />}
+                        {screen && !whiteboardOpen && <ScreenSharePreview stream={screenShareStream} />}
 
                         <ControlBar
                             micOn={Boolean(audio)}
@@ -2922,6 +2988,7 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                             meetingToolsOpen={Boolean(openTool)}
                             onToggleMeetingTools={() => (openTool ? setOpenTool(null) : openToolPanel("menu"))}
                             pollNeedsVote={needsVote}
+                            whiteboardLive={whiteboardLive && !whiteboardOpen}
                             onOpenSettings={() => setInCallSettingsOpen(true)}
                         />
                     </div>
@@ -2950,6 +3017,13 @@ const VideoMeet = ({ meetingCode, initialPreview, guest = null, invitePasscode =
                         isEnded={hasFinalResults}
                         onOpen={handleOpenPolls}
                         onDismiss={dismissPollAlert}
+                    />
+                )}
+                {inCall && showWhiteboardAlert && (
+                    <WhiteboardAlert
+                        name={participants[whiteboardPresenter.socketId] || "The host"}
+                        onOpen={() => openToolPanel("whiteboard")}
+                        onDismiss={() => setSeenWhiteboardSince(whiteboardSince)}
                     />
                 )}
                 {handAlertNames.length > 0 && (

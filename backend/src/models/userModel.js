@@ -8,10 +8,10 @@ const userSchema = new Schema({
     // so legacy users created before email existed keep working.
     email : {
         type:String,
-        unique:true,
         trim:true,
         lowercase:true,
-        partialFilterExpression: { email: { $type: "string" } }
+        // Mongoose ignores partialFilterExpression outside `index`.
+        index: { unique: true, partialFilterExpression: { email: { $type: "string" } } }
     },
     emailVerified : {type:Boolean,default:false},
     // Pending new email awaiting verification (Task 4.3); active email stays unchanged until verified.
@@ -22,8 +22,7 @@ const userSchema = new Schema({
     // Google account ID ("sub") linked to this user (Feature 3).
     googleId : {
         type:String,
-        unique:true,
-        partialFilterExpression: { googleId: { $type: "string" } }
+        index: { unique: true, partialFilterExpression: { googleId: { $type: "string" } } }
     },
     // Meeting defaults applied on the pre-join screen (Task 4.7 / Feature 11).
     meetingPreferences : {

@@ -37,6 +37,7 @@ const PARTICIPANT_PERMISSION_TOGGLES = [
     { key: "allowReactions", label: "Send reactions" },
     { key: "allowQuestions", label: "Ask questions" },
     { key: "notesEdit", label: "Edit notes" },
+    { key: "whiteboardEdit", label: "Draw on the whiteboard" },
     { key: "allowScreenShare", label: "Share their screen" },
     { key: "allowSelfUnmute", label: "Unmute themselves" },
     { key: "allowSelfRename", label: "Rename themselves" },
